@@ -955,7 +955,7 @@ function ConnectionForm({
         >
           {saving ? "Saving…" : connection === undefined ? "Add connection" : "Save connection"}
         </button>
-        {onRemoved === undefined ? null : (
+        {connection === undefined || onRemoved === undefined ? null : (
           <button
             type="button"
             onClick={() => void remove()}
