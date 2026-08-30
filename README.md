@@ -3,6 +3,17 @@
 Read-only Sentry issue browser for bb. It adds a **Sentry Issues** sidebar
 panel and fetches issues from one or more configured Sentry connections.
 
+## Showcase
+
+These screenshots use synthetic Demo Workspace data and contain no customer
+projects, issue identifiers, tokens, or Sentry URLs.
+
+![Sentry Issues overview](assets/showcase/sentry-issues-overview.png)
+
+![Sentry issue detail](assets/showcase/sentry-issues-detail.png)
+
+![Sentry connection setup](assets/showcase/sentry-issues-setup.png)
+
 ## Configure
 
 After installation, the Sentry Issues panel opens with an inline setup form.
