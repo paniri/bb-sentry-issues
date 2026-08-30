@@ -5,6 +5,4 @@
 .playwright-mcp/
 node_modules/
 output/
-*.test.mjs
-test-loader.mjs
-test-register.mjs
+tests/

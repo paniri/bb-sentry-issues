@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import plugin from "./server.ts";
+import plugin from "../src/server.ts";
 
 let hostNumber = 0;
 

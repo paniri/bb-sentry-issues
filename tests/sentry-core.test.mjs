@@ -37,7 +37,7 @@ import {
   splitProjectSlugs,
   testSentryConnection,
   validateSentryBaseUrl,
-} from "./sentry-core.ts";
+} from "../src/sentry-core.ts";
 
 test("normalizes issues, redacts PII, and sorts newest first", () => {
   assert.equal(redactPii("alice@example.com at 192.168.1.2"), "[redacted] at [redacted]");

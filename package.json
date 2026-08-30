@@ -19,8 +19,8 @@
     "branding": {
       "icon": "Bug"
     },
-    "server": "./server.ts",
-    "app": "./app.tsx"
+    "server": "./src/server.ts",
+    "app": "./src/app.tsx"
   },
   "dependencies": {
     "lucide-react": "^1.37.0",
@@ -54,6 +54,6 @@
   "scripts": {
     "build": "bb plugin build",
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --import ./test-register.mjs --test sentry-core.test.mjs server-security.test.mjs server-lifecycle.test.mjs server-contract.test.mjs"
+    "test": "node --experimental-strip-types --import ./tests/test-register.mjs --test tests/sentry-core.test.mjs tests/server-security.test.mjs tests/server-lifecycle.test.mjs tests/server-contract.test.mjs"
   }
 }

@@ -23,8 +23,8 @@
     "skipLibCheck": false
   },
   "include": [
-    "server.ts",
-    "app.tsx",
-    "sentry-core.ts"
+    "src/server.ts",
+    "src/app.tsx",
+    "src/sentry-core.ts"
   ]
 }
