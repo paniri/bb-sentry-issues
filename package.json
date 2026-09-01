@@ -20,7 +20,10 @@
       "icon": "Bug"
     },
     "server": "./src/server.ts",
-    "app": "./src/app.tsx"
+    "app": "./src/app.tsx",
+    "skills": [
+      "skills"
+    ]
   },
   "dependencies": {
     "lucide-react": "^1.37.0",
@@ -39,21 +42,27 @@
     "@radix-ui/react-popover": "^1.1.19",
     "@radix-ui/react-select": "^2.3.3",
     "@radix-ui/react-tooltip": "^1.2.12",
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "better-sqlite3": "^12.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "cron-parser": "^5.10.0",
     "hono": "^4.11.9",
+    "jsdom": "^29.1.1",
     "sonner": "^1.7.4",
     "tailwind-merge": "^3.4.0",
     "typescript": "^5.7.0",
-    "vaul": "^1.1.2"
+    "vaul": "^1.1.2",
+    "vitest": "^4.1.11"
   },
   "scripts": {
     "build": "bb plugin build",
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --import ./tests/test-register.mjs --test tests/sentry-core.test.mjs tests/server-security.test.mjs tests/server-lifecycle.test.mjs tests/server-contract.test.mjs"
+    "test": "npm run test:server && npm run test:app",
+    "test:server": "node --experimental-strip-types --import ./tests/test-register.mjs --test tests/sentry-core.test.mjs tests/server-security.test.mjs tests/server-lifecycle.test.mjs tests/server-contract.test.mjs",
+    "test:app": "vitest run tests/app-contract.test.tsx"
   }
 }

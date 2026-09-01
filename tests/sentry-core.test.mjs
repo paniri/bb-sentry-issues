@@ -38,6 +38,41 @@ import {
   testSentryConnection,
   validateSentryBaseUrl,
 } from "../src/sentry-core.ts";
+import {
+  automaticLocalProjectLink,
+  parseGitRemoteRepository,
+} from "../src/project-linking.ts";
+
+test("matches a Sentry project to one BB project through its git origin", () => {
+  assert.equal(
+    parseGitRemoteRepository("git@github.com:MacHatter1/bb-sentry-issues.git"),
+    "MacHatter1/bb-sentry-issues",
+  );
+  assert.deepEqual(
+    automaticLocalProjectLink("bb-sentry-issues", [
+      {
+        id: "local-sentry",
+        name: "Sentry plugin",
+        path: "/work/bb-sentry-issues",
+        repositories: ["MacHatter1/bb-sentry-issues"],
+      },
+    ]),
+    {
+      localProjectId: "local-sentry",
+      repository: "MacHatter1/bb-sentry-issues",
+    },
+  );
+});
+
+test("does not auto-link an ambiguous repository name", () => {
+  assert.equal(
+    automaticLocalProjectLink("web", [
+      { id: "local-one", name: "One", path: "/work/one", repositories: ["acme/web"] },
+      { id: "local-two", name: "Two", path: "/work/two", repositories: ["other/web"] },
+    ]),
+    null,
+  );
+});
 
 test("normalizes issues, redacts PII, and sorts newest first", () => {
   assert.equal(redactPii("alice@example.com at 192.168.1.2"), "[redacted] at [redacted]");

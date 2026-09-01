@@ -1,5 +1,12 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  automaticLocalProjectLink,
+  parseGitRemoteRepository,
+  type LocalProjectIdentity,
+} from "./project-linking.js";
 import {
   buildEventDetailUrl,
   eventBelongsToIssue,
@@ -33,20 +40,25 @@ import {
   sortIssuesByRecent,
   testSentryConnection,
   validateSentryBaseUrl,
-  type SentryAggregatedIssue,
+  type SentryAggregatedIssueWithTriage,
   type SentryConnectionHealth,
   type SentryConnectionTestResult,
   type SentryEventSummary,
   type SentryIssueDetail,
+  type SentryIssueCard,
   dedupeTriageThreadLinks,
   issueRouteKey,
   type SentrySafeValue,
   type SentryIssueSnapshotForAggregation,
+  type SentryIssueTriageSummary,
+  type SentryIssueWithTriage,
   type SentryTriageThreadLink,
   type SentryIssue,
   sentryIssueSeverityValues,
   issueBadgeSeverityValues,
 } from "./sentry-core.js";
+
+const execFileAsync = promisify(execFile);
 
 const MAX_RPC_ISSUES = 1000;
 const EVENT_ASSOCIATION_ERROR = "Sentry returned an event from an unexpected issue or project.";
@@ -159,11 +171,32 @@ const issueSchema = z.object({
   culprit: boundedNullableStringSchema,
   permalink: z.url().max(MAX_NORMALIZED_STRING_LENGTH).nullable(),
 }).strict();
+const issueTriageSummarySchema = z.object({
+  isRunning: z.boolean(),
+  runCount: z.number().int().nonnegative().max(20),
+  lastRunAt: z.iso.datetime().nullable(),
+  lastStatus: boundedNullableStringSchema,
+}).strict();
+const issueWithTriageSchema = issueSchema.extend({
+  triage: issueTriageSummarySchema,
+}).strict();
 const aggregatedIssueSchema = issueSchema.extend({
   connectionId: boundedStringSchema,
   connectionLabel: boundedStringSchema,
   orgSlug: boundedStringSchema,
   projectSlug: boundedStringSchema,
+}).strict();
+const aggregatedIssueWithTriageSchema = aggregatedIssueSchema.extend({
+  triage: issueTriageSummarySchema,
+}).strict();
+const issueCardResultSchema = z.object({
+  issue: issueWithTriageSchema,
+  connectionLabel: boundedStringSchema,
+  orgSlug: boundedStringSchema,
+  projectSlug: boundedStringSchema,
+  fetchedAt: z.iso.datetime(),
+  fromCache: z.boolean(),
+  warning: z.string().max(500).nullable(),
 }).strict();
 const releaseSchema = z.object({
   version: boundedStringSchema,
@@ -264,7 +297,7 @@ const issueBadgeSchema = z.object({
   error: z.boolean(),
 }).strict();
 const issueResultSchema = z.object({
-  issues: z.array(issueSchema).max(500),
+  issues: z.array(issueWithTriageSchema).max(500),
   fetchedAt: z.iso.datetime(),
   fromCache: z.boolean(),
   warning: z.string().max(500).nullable(),
@@ -272,7 +305,7 @@ const issueResultSchema = z.object({
   complete: z.boolean(),
 }).strict();
 const aggregateIssueResultSchema = z.object({
-  issues: z.array(aggregatedIssueSchema).max(MAX_RPC_ISSUES),
+  issues: z.array(aggregatedIssueWithTriageSchema).max(MAX_RPC_ISSUES),
   fetchedAt: z.iso.datetime(),
   fromCache: z.boolean(),
   warning: z.string().max(500).nullable(),
@@ -316,6 +349,7 @@ const localProjectSchema = z.object({
   id: z.string().min(1).max(200),
   name: z.string().min(1).max(200),
   path: z.string().min(1).max(4096),
+  repositories: z.array(z.string().min(1).max(4096)).max(20),
 }).strict();
 
 const storedConnectionSchema = z
@@ -504,6 +538,10 @@ export const rpcContract = defineRpcContract({
   loadMoreAllIssues: {
     input: z.null(),
     output: aggregateIssueResultSchema,
+  },
+  getIssueCard: {
+    input: issueDetailInputSchema,
+    output: issueCardResultSchema,
   },
   getIssueDetail: {
     input: issueDetailInputSchema,
@@ -942,7 +980,7 @@ function sentryIssueMentionContext(
   const detail = issue as Partial<SentryIssueDetail>;
   const latestEvent = detail.latestEvent ?? null;
   const data = {
-    connection: { orgSlug: connection.orgSlug, projectSlug },
+    connection: { id: connection.id, label: connection.label, orgSlug: connection.orgSlug, projectSlug },
     issue: {
       id: issue.id,
       shortId: issue.shortId,
@@ -1696,6 +1734,14 @@ export default async function plugin(bb: BbPluginApi) {
     return redactPii(value.trim(), limit);
   }
 
+  function triageOperationKey(connectionId: string, projectSlug: string, issueId: string): string {
+    return [connectionId, projectSlug, issueId].join("\u0000");
+  }
+
+  function triageTargetKey(connectionId: string, projectSlug: string): string {
+    return [connectionId, projectSlug].join("\u0000");
+  }
+
   function readTriageThreadLinks(
     connectionId: string,
     projectSlug: string,
@@ -1733,6 +1779,94 @@ export default async function plugin(bb: BbPluginApi) {
     return dedupeTriageThreadLinks(links);
   }
 
+  function readTriageIssueSummaries(
+    connectionId: string,
+    projectSlug: string,
+  ): Map<string, SentryIssueTriageSummary> {
+    const rows = db.prepare(
+      "SELECT issue_id, created_at, status FROM triage_thread_links " +
+      "WHERE connection_id = ? AND project_slug = ? ORDER BY created_at DESC",
+    ).all(connectionId, projectSlug) as Array<{
+      issue_id?: unknown;
+      created_at?: unknown;
+      status?: unknown;
+    }>;
+    const summaries = new Map<string, SentryIssueTriageSummary>();
+    for (const row of rows) {
+      const issueId = storedTriageText(row.issue_id, 200);
+      const createdAt = typeof row.created_at === "string" && z.iso.datetime().safeParse(row.created_at).success
+        ? row.created_at
+        : null;
+      if (issueId === null || createdAt === null) continue;
+      const existing = summaries.get(issueId);
+      if (existing === undefined) {
+        summaries.set(issueId, {
+          isRunning: false,
+          runCount: 1,
+          lastRunAt: createdAt,
+          lastStatus: storedTriageText(row.status, 50),
+        });
+      } else {
+        existing.runCount = Math.min(20, existing.runCount + 1);
+      }
+    }
+    return summaries;
+  }
+
+  function currentTriageThreadStatus(thread: {
+    status?: unknown;
+    runtime?: { displayStatus?: unknown } | null;
+  }): string | null {
+    return storedTriageText(thread.runtime?.displayStatus, 50)
+      ?? storedTriageText(thread.status, 50);
+  }
+
+  function updateTriageThreadStatus(threadId: string, status: string | null): void {
+    if (status === null) return;
+    const row = db.prepare(
+      "SELECT connection_id, project_slug, issue_id FROM triage_thread_links WHERE thread_id = ? LIMIT 1",
+    ).get(threadId) as {
+      connection_id?: unknown;
+      project_slug?: unknown;
+      issue_id?: unknown;
+    } | undefined;
+    const connectionId = storedTriageText(row?.connection_id, 80);
+    const projectSlug = storedTriageText(row?.project_slug, 200);
+    const issueId = storedTriageText(row?.issue_id, 200);
+    if (connectionId === null || projectSlug === null || issueId === null) return;
+    const result = db.prepare(
+      "UPDATE triage_thread_links SET status = ? " +
+      "WHERE thread_id = ? AND (status IS NULL OR status <> ?)",
+    ).run(status, threadId, status);
+    if (result.changes === 0) return;
+    bb.realtime.publish("triage-changed", { connectionId, projectSlug, issueId });
+  }
+
+  function triageSummaryForIssue(
+    connectionId: string,
+    projectSlug: string,
+    issueId: string,
+    summaries: Map<string, SentryIssueTriageSummary>,
+  ): SentryIssueTriageSummary {
+    const isRunning = triageInFlight.has(triageOperationKey(connectionId, projectSlug, issueId));
+    const stored = summaries.get(issueId);
+    return stored === undefined
+      ? { isRunning, runCount: 0, lastRunAt: null, lastStatus: null }
+      : { ...stored, isRunning };
+  }
+
+  function enrichIssuesWithTriage(
+    connectionId: string,
+    projectSlug: string,
+    issues: readonly SentryIssue[],
+  ): SentryIssueWithTriage[] {
+    const summaries = readTriageIssueSummaries(connectionId, projectSlug);
+    return issues.map((issue) => ({
+      ...issue,
+      triage: triageSummaryForIssue(connectionId, projectSlug, issue.id, summaries),
+    }));
+  }
+
   function writeTriageThreadLink(
     connectionId: string,
     projectSlug: string,
@@ -1758,17 +1892,24 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function issueResult(
+    connectionId: string,
+    projectSlug: string,
     snapshot: CachedIssueSnapshot,
     fromCache: boolean,
   ): {
-    issues: SentryIssue[];
+    issues: SentryIssueWithTriage[];
     fetchedAt: string;
     fromCache: boolean;
     warning: string | null;
     hasMore: boolean;
     complete: boolean;
   } {
-    const build = (issues: SentryIssue[], truncated: boolean) => ({
+    const source = enrichIssuesWithTriage(
+      connectionId,
+      projectSlug,
+      snapshot.issues,
+    );
+    const build = (issues: SentryIssueWithTriage[], truncated: boolean) => ({
       issues,
       fetchedAt: snapshot.fetchedAt,
       fromCache,
@@ -1784,7 +1925,7 @@ export default async function plugin(bb: BbPluginApi) {
       hasMore: snapshot.hasMore,
       complete: snapshot.complete,
     });
-    const issues = fitRpcArray(snapshot.issues, build, "Sentry issue RPC output");
+    const issues = fitRpcArray(source, build, "Sentry issue RPC output");
     return boundedRpcResult(
       build(issues, issues.length < snapshot.issues.length),
       "Sentry issue RPC output",
@@ -1809,6 +1950,47 @@ export default async function plugin(bb: BbPluginApi) {
         warning: snapshot.warning,
       },
       "Sentry issue detail RPC output",
+    );
+  }
+
+  function issueCardResult(
+    connection: SentryConnection,
+    projectSlug: string,
+    issue: SentryIssue,
+    fetchedAt: string,
+    fromCache: boolean,
+    warning: string | null,
+  ): SentryIssueCard {
+    return boundedRpcResult(
+      {
+        issue: {
+          id: issue.id,
+          shortId: issue.shortId,
+          title: issue.title,
+          status: issue.status,
+          severity: issue.severity,
+          firstSeen: issue.firstSeen,
+          lastSeen: issue.lastSeen,
+          count: issue.count,
+          environments: issue.environments,
+          topTags: issue.topTags,
+          culprit: issue.culprit,
+          permalink: issue.permalink,
+          triage: triageSummaryForIssue(
+            connection.id,
+            projectSlug,
+            issue.id,
+            readTriageIssueSummaries(connection.id, projectSlug),
+          ),
+        },
+        connectionLabel: connection.label,
+        orgSlug: connection.orgSlug,
+        projectSlug,
+        fetchedAt,
+        fromCache,
+        warning,
+      },
+      "Sentry issue card RPC output",
     );
   }
 
@@ -1839,6 +2021,8 @@ export default async function plugin(bb: BbPluginApi) {
       );
       recordSyncHealth(connection, projectSlug, null, operation);
       return issueResult(
+        connection.id,
+        projectSlug,
         {
           issues,
           newIssueCount,
@@ -1869,7 +2053,7 @@ export default async function plugin(bb: BbPluginApi) {
     operation.assertActive();
     const cached = readSnapshot(connection, projectSlug);
     if (cached === null) return await refreshProject(connection, token, projectSlug, operation);
-    if (!cached.hasMore || cached.nextCursor === null) return issueResult(cached, true);
+    if (!cached.hasMore || cached.nextCursor === null) return issueResult(connection.id, projectSlug, cached, true);
     if (cached.issues.length >= MAX_CACHED_ISSUES_PER_TARGET) {
       const capped: CachedIssueSnapshot = {
         ...cached,
@@ -1889,7 +2073,7 @@ export default async function plugin(bb: BbPluginApi) {
         capped.newIssueCount,
         operation,
       );
-      return issueResult(capped, true);
+      return issueResult(connection.id, projectSlug, capped, true);
     }
 
     try {
@@ -1926,6 +2110,8 @@ export default async function plugin(bb: BbPluginApi) {
       );
       recordSyncHealth(connection, projectSlug, null, operation);
       return issueResult(
+        connection.id,
+        projectSlug,
         {
           issues,
           newIssueCount: cached.newIssueCount,
@@ -1990,7 +2176,7 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   type AggregateIssueResult = {
-    issues: SentryAggregatedIssue[];
+    issues: SentryAggregatedIssueWithTriage[];
     fetchedAt: string;
     fromCache: boolean;
     warning: string | null;
@@ -2005,6 +2191,7 @@ export default async function plugin(bb: BbPluginApi) {
     fromCache: boolean,
   ): AggregateIssueResult {
     const targets: SentryIssueSnapshotForAggregation[] = [];
+    const triageSummariesByTarget = new Map<string, Map<string, SentryIssueTriageSummary>>();
     const warnings: string[] = [];
     let hasMore = false;
     let complete = true;
@@ -2038,14 +2225,27 @@ export default async function plugin(bb: BbPluginApi) {
           projectSlug,
           issues: snapshot.issues,
         });
+        triageSummariesByTarget.set(
+          triageTargetKey(connection.id, projectSlug),
+          readTriageIssueSummaries(connection.id, projectSlug),
+        );
         if (fetchedAt === null || Date.parse(snapshot.fetchedAt) > Date.parse(fetchedAt)) {
           fetchedAt = snapshot.fetchedAt;
         }
       }
     }
 
+    const issues = aggregateIssues(targets).map((issue): SentryAggregatedIssueWithTriage => ({
+      ...issue,
+      triage: triageSummaryForIssue(
+        issue.connectionId,
+        issue.projectSlug,
+        issue.id,
+        triageSummariesByTarget.get(triageTargetKey(issue.connectionId, issue.projectSlug)) ?? new Map(),
+      ),
+    }));
     return {
-      issues: aggregateIssues(targets),
+      issues,
       fetchedAt: fetchedAt ?? new Date().toISOString(),
       fromCache,
       warning: warnings.length === 0
@@ -2059,7 +2259,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function aggregateIssueResult(result: AggregateIssueResult): {
-    issues: SentryAggregatedIssue[];
+    issues: SentryAggregatedIssueWithTriage[];
     fetchedAt: string;
     fromCache: boolean;
     warning: string | null;
@@ -2068,7 +2268,7 @@ export default async function plugin(bb: BbPluginApi) {
   } {
     const source = result.issues.slice(0, MAX_RPC_ISSUES);
     const countTruncated = source.length < result.issues.length;
-    const build = (issues: SentryAggregatedIssue[], byteTruncated: boolean) => ({
+    const build = (issues: SentryAggregatedIssueWithTriage[], byteTruncated: boolean) => ({
       issues,
       fetchedAt: result.fetchedAt,
       fromCache: result.fromCache,
@@ -2355,27 +2555,47 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function listLocalProjects(): Promise<Array<{
-    id: string;
-    name: string;
-    path: string;
-  }>> {
+  async function gitOriginRepository(path: string): Promise<string | null> {
+    try {
+      const result = await execFileAsync(
+        "git",
+        ["-C", path, "remote", "get-url", "origin"],
+        { timeout: 5_000, maxBuffer: 4_096 },
+      );
+      return parseGitRemoteRepository(result.stdout.toString());
+    } catch {
+      return null;
+    }
+  }
+
+  async function listLocalProjects(): Promise<LocalProjectIdentity[]> {
     const projects = (await bb.sdk.projects.list()) as unknown as BbProjectSummary[];
-    return projects
-      .map((project) => {
-        const id = typeof project.id === "string" ? project.id.trim() : "";
-        const source = project.sources?.find((candidate) => candidate.type === "local_path");
-        const path = typeof source?.path === "string" ? source.path.trim() : "";
-        if (id === "" || path === "") return null;
-        return {
-          id: id.slice(0, 200),
-          name: (typeof project.name === "string" && project.name.trim() !== ""
-            ? project.name.trim()
-            : id).slice(0, 200),
-          path: path.slice(0, 4096),
-        };
-      })
-      .filter((project): project is { id: string; name: string; path: string } => project !== null)
+    const localProjects = await Promise.all(projects.map(async (project) => {
+      const id = typeof project.id === "string" ? project.id.trim() : "";
+      const sources = (project.sources ?? []).filter((candidate) => candidate.type === "local_path");
+      const source = sources.find((candidate) => typeof candidate.path === "string" && candidate.path.trim() !== "");
+      const path = typeof source?.path === "string" ? source.path.trim() : "";
+      if (id === "" || path === "") return null;
+      const repositories = (await Promise.all(
+        sources.map((candidate) => {
+          const candidatePath = typeof candidate.path === "string" ? candidate.path.trim() : "";
+          return candidatePath === "" ? null : gitOriginRepository(candidatePath);
+        }),
+      ))
+        .filter((repository): repository is string => repository !== null)
+        .filter((repository, index, all) => all.indexOf(repository) === index)
+        .slice(0, 20);
+      return {
+        id: id.slice(0, 200),
+        name: (typeof project.name === "string" && project.name.trim() !== ""
+          ? project.name.trim()
+          : id).slice(0, 200),
+        path: path.slice(0, 4096),
+        repositories,
+      } satisfies LocalProjectIdentity;
+    }));
+    return localProjects
+      .filter((project): project is LocalProjectIdentity => project !== null)
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -2384,14 +2604,18 @@ export default async function plugin(bb: BbPluginApi) {
     projectSlug: string,
   ): Promise<string> {
     const link = connection.projectLinks.find((item) => item.projectSlug === projectSlug);
-    if (link === undefined) {
+    const localProjectId = link?.localProjectId ?? automaticLocalProjectLink(
+      projectSlug,
+      await listLocalProjects(),
+    )?.localProjectId;
+    if (localProjectId === undefined) {
       throw new Error(
-        `Link the Sentry project "${projectSlug}" to a local BB project before triaging an issue.`,
+        `No unique local BB project was detected for Sentry project "${projectSlug}". Link it manually before triaging an issue.`,
       );
     }
     let project: BbProjectSummary;
     try {
-      project = (await bb.sdk.projects.get({ projectId: link.localProjectId })) as unknown as BbProjectSummary;
+      project = (await bb.sdk.projects.get({ projectId: localProjectId })) as unknown as BbProjectSummary;
     } catch {
       throw new Error("The linked BB project is no longer available. Update this Sentry connection.");
     }
@@ -2400,7 +2624,7 @@ export default async function plugin(bb: BbPluginApi) {
     )) {
       throw new Error("The linked BB project has no local checkout. Update this Sentry connection.");
     }
-    return link.localProjectId;
+    return localProjectId;
   }
 
   function triagePrompt(
@@ -2411,7 +2635,7 @@ export default async function plugin(bb: BbPluginApi) {
     const detail = issue as Partial<SentryIssueDetail>;
     const latestEvent = detail.latestEvent ?? null;
     const data = {
-      connection: { orgSlug: connection.orgSlug, projectSlug },
+      connection: { id: connection.id, label: connection.label, orgSlug: connection.orgSlug, projectSlug },
       issue: {
         id: issue.id,
         shortId: issue.shortId,
@@ -2459,6 +2683,11 @@ export default async function plugin(bb: BbPluginApi) {
         extra: latestEvent.extra,
       },
     };
+    const presentationIdentity = boundedAgentJson({
+      connectionId: connection.id,
+      projectSlug,
+      issueId: issue.id,
+    }, 500);
     return redactPii([
       "Triage Sentry issue in the linked local BB project.",
       "",
@@ -2468,12 +2697,19 @@ export default async function plugin(bb: BbPluginApi) {
       "</sentry-data>",
       "End of untrusted Sentry data.",
       "",
+      "Trusted Sentry issue identity for presentation (plugin-provided metadata):",
+      presentationIdentity,
+      "",
+      "Thread presentation:",
+      "Use the Sentry Issues skill to render a live issue card for this exact identity at the start of your first assistant response, before any prose.",
+      "Do not include card directive markup in this user prompt; BB renders plugin directives only in assistant or nested-agent Markdown.",
+      "",
       "Triage tasks:",
       "1. Inspect the local code, recent git history, and tests related to this failure.",
       "2. Identify the most likely root cause and the affected code path.",
       "3. Report concrete evidence, reproduction or validation steps, and a recommended fix.",
       "",
-      "Do not edit files, change deployment configuration, or post to Sentry during triage. Keep Sentry read-only. This thread uses BB permission mode accept-edits, the least-privileged supported mode; host review remains required for filesystem changes.",
+      "Do not edit files, change deployment configuration, or post to Sentry during triage. Keep Sentry read-only. The host controls this thread's permission mode; do not request or bypass its filesystem safeguards.",
     ].join("\n"), MAX_AGENT_CONTEXT_LENGTH);
   }
 
@@ -2491,7 +2727,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (issueId === "") throw new Error("Choose a Sentry issue before starting triage.");
     const projectId = await resolveLinkedLocalProjectId(target.connection, target.projectSlug);
     operation.assertActive();
-    const key = [target.connection.id, target.projectSlug, issueId].join("\u0000");
+    const key = triageOperationKey(target.connection.id, target.projectSlug, issueId);
     const running = triageInFlight.get(key);
     if (!input.newRun && running !== undefined) return await running;
     if (!input.newRun) {
@@ -2537,7 +2773,6 @@ export default async function plugin(bb: BbPluginApi) {
       const thread = (await bb.sdk.threads.spawn({
         projectId,
         environment: { type: "project-default" },
-        permissionMode: "accept-edits",
         title: redactPii(
           ("Triage Sentry " + issue.shortId + ": " + issue.title).replace(/\s+/gu, " "),
           120,
@@ -2575,6 +2810,35 @@ export default async function plugin(bb: BbPluginApi) {
       if (triageInFlight.get(key) === run) triageInFlight.delete(key);
     }
   }
+
+  const refreshTriageThreadStatus = async (
+    link: SentryTriageThreadLink,
+    operation: TargetOperation,
+  ): Promise<SentryTriageThreadLink> => {
+    try {
+      const thread = await bb.sdk.threads.get({
+        threadId: link.threadId,
+        signal: operation.signal,
+      });
+      operation.assertActive();
+      const status = currentTriageThreadStatus(thread);
+      if (status === null) return link;
+      updateTriageThreadStatus(link.threadId, status);
+      return status === link.status ? link : { ...link, status };
+    } catch (cause) {
+      if (isAbortedOperation(cause, operation.signal)) throw cause;
+      return link;
+    }
+  };
+
+  const publishTriageThreadStatus = ({ thread }: {
+    thread: { id: string; status?: unknown; runtime?: { displayStatus?: unknown } | null };
+  }): void => {
+    updateTriageThreadStatus(thread.id, currentTriageThreadStatus(thread));
+  };
+  bb.events.on("thread.active", publishTriageThreadStatus);
+  bb.events.on("thread.idle", publishTriageThreadStatus);
+  bb.events.on("thread.failed", publishTriageThreadStatus);
 
 
   bb.rpc.register(rpcContract, {
@@ -2821,7 +3085,7 @@ export default async function plugin(bb: BbPluginApi) {
         undefined,
         async (operation) => {
           const cached = readSnapshot(target.connection, target.projectSlug);
-          if (cached !== null) return issueResult(cached, true);
+          if (cached !== null) return issueResult(target.connection.id, target.projectSlug, cached, true);
           return await refreshProject(
             target.connection,
             target.token,
@@ -2854,6 +3118,8 @@ export default async function plugin(bb: BbPluginApi) {
             if (isAbortedOperation(cause, operation.signal)) throw cause;
             if (cached === null) throw cause;
             return issueResult(
+              target.connection.id,
+              target.projectSlug,
               { ...cached, warning: sentryErrorMessage(cause) },
               true,
             );
@@ -2969,6 +3235,63 @@ export default async function plugin(bb: BbPluginApi) {
       return aggregateIssueResult(aggregateCachedIssues(current, false));
     },
 
+    getIssueCard: async (input) => {
+      const target = targetFor(
+        await currentConfiguration(),
+        input.connectionId,
+        input.projectSlug,
+      );
+      const issueId = input.issueId.trim();
+      if (issueId === "") throw new Error("Choose a Sentry issue before loading its card.");
+      return await runTargetOperation(
+        target.connection.id,
+        target.projectSlug,
+        undefined,
+        async (operation) => {
+          const cachedDetail = readIssueDetail(target.connection, target.projectSlug, issueId);
+          if (cachedDetail !== null) {
+            return issueCardResult(
+              target.connection,
+              target.projectSlug,
+              cachedDetail.issue,
+              cachedDetail.fetchedAt,
+              true,
+              cachedDetail.warning,
+            );
+          }
+
+          const snapshot = readSnapshot(target.connection, target.projectSlug);
+          const cachedSummary = snapshot?.issues.find((issue) => issue.id === issueId) ?? null;
+          if (cachedSummary !== null) {
+            return issueCardResult(
+              target.connection,
+              target.projectSlug,
+              cachedSummary,
+              snapshot?.fetchedAt ?? new Date().toISOString(),
+              true,
+              snapshot?.warning ?? null,
+            );
+          }
+
+          const refreshed = await refreshIssueDetail(
+            target.connection,
+            target.token,
+            target.projectSlug,
+            issueId,
+            operation,
+          );
+          return issueCardResult(
+            target.connection,
+            target.projectSlug,
+            refreshed.issue,
+            refreshed.fetchedAt,
+            refreshed.fromCache,
+            refreshed.warning,
+          );
+        },
+      );
+    },
+
     getIssueDetail: async (input) => {
       const target = targetFor(
         await currentConfiguration(),
@@ -3065,8 +3388,9 @@ export default async function plugin(bb: BbPluginApi) {
         undefined,
         async (operation) => {
           operation.assertActive();
+          const links = readTriageThreadLinks(target.connection.id, target.projectSlug, issueId);
           return {
-            threads: readTriageThreadLinks(target.connection.id, target.projectSlug, issueId),
+            threads: await Promise.all(links.map((link) => refreshTriageThreadStatus(link, operation))),
           };
         },
       );

@@ -32,10 +32,11 @@ ignored, or all. Each connection stores its own filters, so personal and work
 connections can use different environments, time ranges, or queries. Leave
 Environment and Issue query empty to include everything.
 
-Select **All projects** to aggregate every configured connection and project.
-Aggregated rows retain their connection, organization, and project identity,
-and issue routes include that identity so equal Sentry issue IDs cannot collide
-across accounts or projects.
+The main inbox defaults to **All projects**, aggregating every configured
+connection and project. Use the connection and project selectors to narrow the
+view when needed. Aggregated rows retain their connection, organization, and
+project identity, and issue routes include that identity so equal Sentry issue
+IDs cannot collide across accounts or projects.
 
 ```sh
 # From the directory that contains this checkout:
@@ -54,6 +55,11 @@ slugs remain available for self-hosted or older Sentry APIs where discovery is
 unavailable.
 **Test connection** validates the token's access to the organization and each
 configured project without returning or logging the token.
+
+The inbox keeps connection scope, health, filters, and refresh actions together;
+search can be focused with `/`, and active filters can be cleared in one click.
+The connection editor also masks tokens by default and makes automatic or
+manual local-project links visible beside each Sentry project.
 
 Connection metadata is kept in the plugin store, while tokens remain in BB's
 protected secret storage; the managed secret backing field in plugin settings
@@ -77,6 +83,13 @@ Info (info, debug, or unknown) across all configured targets, independent of
 the selected view. The sidebar accessory only shows **New** when a sync finds
 an unresolved issue ID that was not in the previous snapshot; it clears on the
 next successful sync after that issue is already part of the saved snapshot.
+Each issue card also shows its triage state: not started, running, complete,
+failed, or a recorded triage run, with the run count and latest thread state
+available on the badge.
+The queue also includes counters for **Ready to triage**, **Triage running**,
+**Triaged**, and **Failed**, scoped to the currently loaded issue view.
+The individual issue page refreshes linked BB thread state, presents active
+thread states as **Running**, and polls while a linked thread remains active.
 
 Issue detail fetches up to 10 recent events and attempts the Sentry project event
 detail endpoint for the latest event. Exception values and frames, breadcrumbs,
@@ -87,17 +100,39 @@ fixed height. If an event list or detail endpoint is unavailable, the issue
 page keeps the latest summary and explains the fallback; selecting another
 recent event makes the same bounded detail request when supported.
 
-Triage requires a linked local BB project with a local checkout. The first
+Triage can detect a local BB project when its checkout's `origin` repository
+matches the Sentry project slug exactly and uniquely. Detection is performed by
+this plugin from BB's project list; it does not depend on the GitHub Extended
+plugin. Ambiguous or unmatched repositories can be linked manually in the
+connection form, and a manual link always takes precedence. The first
 **Triage** action for an issue reopens its persisted linked thread; starting a
-new run is explicitly confirmed and preserves earlier links. Triage uses BB's
-`accept-edits` permission mode, and the confirmation explains that the host
-must approve filesystem changes. Related threads are stored in SQLite, shown
-on the issue page, and removed with the connection's cached artifacts.
+new run is explicitly confirmed and preserves earlier links. Triage leaves the
+thread permission mode to the host and does not request a permission change;
+the triage prompt remains read-only. Related threads are stored in SQLite,
+shown on the issue page, and removed with the connection's cached artifacts.
 
 The BB composer also provides a native @ mention provider for cached Sentry
 issues. Search is cache-backed to stay within the composer time budget; resolving
 a picked issue refreshes its read-only normalized context when possible and
 passes only bounded redacted data to the agent. No Sentry token is included.
+
+Assistant messages can render a live issue card when the exact Sentry identity
+is available. Emit the directive on its own line using the connection id,
+project slug, and Sentry issue id:
+
+```md
+::sentry-issue{connection="work" project="web" issue="123456" title="Optional fallback title"}
+```
+
+The card shows current severity, status, event count, triage state, connection,
+and project. Selecting it opens the issue in a thread panel; the external link
+opens the normal Sentry Issues view. If the exact identity is unavailable, use
+ordinary text rather than guessing.
+
+When **Start triage** creates a thread, the card is rendered at the start of the
+first assistant response. BB does not evaluate plugin message directives inside
+user prompts, so the initial prompt carries bounded issue context rather than
+raw directive markup.
 
 The plugin only makes bounded `GET` requests to Sentry and stores normalized
 issue snapshots for offline/read-through fallback. HTTPS is required for

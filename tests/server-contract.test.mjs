@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../src/server.ts";
 
 let hostNumber = 0;
@@ -221,6 +221,48 @@ test("bounds cached issue details per project", async () => {
   }
 });
 
+test("serves a bounded issue card with triage state and read-through caching", async () => {
+  let detailRequests = 0;
+  const loaded = await loadHost({
+    connections: [connection()],
+    tokens: { work: "test-token" },
+    fetchResponse: async (url) => {
+      if (url.pathname.endsWith("/events/")) return response([]);
+      detailRequests += 1;
+      return response({ ...issue("42"), project: { slug: "web" } });
+    },
+  });
+  try {
+    const { host } = loaded;
+    const first = await host.harness.behavior.callRpc("getIssueCard", {
+      connectionId: "work",
+      projectSlug: "web",
+      issueId: "42",
+    });
+    assert.equal(first.issue.id, "42");
+    assert.equal(first.issue.shortId, "WEB-42");
+    assert.equal(first.issue.triage.runCount, 0);
+    assert.equal(first.connectionLabel, "work");
+    assert.equal(first.orgSlug, "acme");
+    assert.equal(first.projectSlug, "web");
+    assert.equal(first.fromCache, false);
+    assert.equal(first.warning, null);
+    assert.equal(Object.hasOwn(first.issue, "logger"), false);
+    assert.equal(detailRequests, 1);
+
+    const second = await host.harness.behavior.callRpc("getIssueCard", {
+      connectionId: "work",
+      projectSlug: "web",
+      issueId: "42",
+    });
+    assert.equal(second.fromCache, true);
+    assert.equal(second.issue.triage.lastStatus, null);
+    assert.equal(detailRequests, 1);
+  } finally {
+    await loaded.cleanup();
+  }
+});
+
 test("paginates project discovery through the RPC boundary", async () => {
   const requests = [];
   const loaded = await loadHost({
@@ -366,6 +408,7 @@ test("serves bounded mention and triage context before removing every artifact",
       },
       threads: {
         spawn: () => ({ id: "thread-1", title: "Triage", status: "idle" }),
+        get: () => ({ status: "active", runtime: { displayStatus: "active" } }),
       },
     },
   });
@@ -392,6 +435,39 @@ test("serves bounded mention and triage context before removing every artifact",
     assert.equal(triage.threadId, "thread-1");
     assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 1);
 
+    const listed = await host.harness.behavior.callRpc("listIssues", {
+      connectionId: "work",
+      projectSlug: "web",
+    });
+    assert.equal(listed.issues[0].triage.isRunning, false);
+    assert.equal(listed.issues[0].triage.runCount, 1);
+    assert.equal(listed.issues[0].triage.lastStatus, "idle");
+    assert.equal(typeof listed.issues[0].triage.lastRunAt, "string");
+
+    const triageThreads = await host.harness.behavior.callRpc("getTriageThreads", {
+      connectionId: "work",
+      projectSlug: "web",
+      issueId: "42",
+    });
+    assert.equal(triageThreads.threads[0].status, "active");
+    const signalsAfterStatusRefresh = host.harness.realtimeSignals.length;
+    const repeatedTriageThreads = await host.harness.behavior.callRpc("getTriageThreads", {
+      connectionId: "work",
+      projectSlug: "web",
+      issueId: "42",
+    });
+    assert.equal(repeatedTriageThreads.threads[0].status, "active");
+    assert.equal(host.harness.realtimeSignals.length, signalsAfterStatusRefresh);
+
+    await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thread-1", status: "idle", runtime: { displayStatus: "idle" } }),
+      lastAssistantText: "Triage complete",
+    });
+    const storedStatus = host.bb.storage.database().prepare(
+      "SELECT status FROM triage_thread_links WHERE thread_id = ?",
+    ).get("thread-1");
+    assert.equal(storedStatus.status, "idle");
+
     await host.harness.behavior.callRpc("removeConnection", {
       connectionId: "work",
       confirmation: "REMOVE",
@@ -404,5 +480,87 @@ test("serves bounded mention and triage context before removing every artifact",
     }
   } finally {
     await loaded.cleanup();
+  }
+});
+
+test("auto-links a unique BB repository and lets a manual link override it", async () => {
+  const repositoryProject = {
+    id: "auto-project",
+    name: "Automatically detected",
+    sources: [{ type: "local_path", path: process.cwd() }],
+  };
+  const manualProject = {
+    id: "manual-project",
+    name: "Manually selected",
+    sources: [{ type: "local_path", path: "/tmp/manual-project" }],
+  };
+  const projects = [repositoryProject, manualProject];
+  const loaded = await loadHost({
+    connections: [connection("work", "bb-sentry-issues")],
+    tokens: { work: "triage-token" },
+    fetchResponse: async (url) => url.pathname.endsWith("/events/")
+      ? response([])
+      : response({
+        ...issue("42", "bb-sentry-issues"),
+        project: { id: "9", slug: "bb-sentry-issues", name: "Sentry issues" },
+      }),
+    sdk: {
+      projects: {
+        list: () => projects,
+        get: ({ projectId }) => projects.find((project) => project.id === projectId),
+      },
+      threads: {
+        spawn: () => ({ id: "auto-thread", title: "Triage", status: "idle" }),
+      },
+    },
+  });
+  try {
+    const localProjects = await loaded.host.harness.behavior.callRpc("getLocalProjects", null);
+    assert.deepEqual(localProjects.projects.find((project) => project.id === "auto-project")?.repositories, [
+      "MacHatter1/bb-sentry-issues",
+    ]);
+    await loaded.host.harness.behavior.callRpc("triageIssue", {
+      connectionId: "work",
+      projectSlug: "bb-sentry-issues",
+      issueId: "42",
+      newRun: true,
+    });
+    assert.equal(loaded.host.harness.inspection.sdk.callsTo("threads.spawn")[0][0].projectId, "auto-project");
+  } finally {
+    await loaded.cleanup();
+  }
+
+  const manualLoaded = await loadHost({
+    connections: [connection("work", "bb-sentry-issues", [{
+      projectSlug: "bb-sentry-issues",
+      localProjectId: "manual-project",
+    }])],
+    tokens: { work: "triage-token" },
+    fetchResponse: async (url) => url.pathname.endsWith("/events/")
+      ? response([])
+      : response({
+        ...issue("43", "bb-sentry-issues"),
+        project: { id: "9", slug: "bb-sentry-issues", name: "Sentry issues" },
+      }),
+    sdk: {
+      projects: {
+        list: () => [repositoryProject],
+        get: ({ projectId }) => projects.find((project) => project.id === projectId),
+      },
+      threads: {
+        spawn: () => ({ id: "manual-thread", title: "Triage", status: "idle" }),
+      },
+    },
+  });
+  try {
+    await manualLoaded.host.harness.behavior.callRpc("triageIssue", {
+      connectionId: "work",
+      projectSlug: "bb-sentry-issues",
+      issueId: "43",
+      newRun: true,
+    });
+    assert.equal(manualLoaded.host.harness.inspection.sdk.callsTo("threads.spawn")[0][0].projectId, "manual-project");
+  } finally {
+    await manualLoaded.cleanup();
   }
 });

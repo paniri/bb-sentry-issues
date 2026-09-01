@@ -1,15 +1,50 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type SyntheticEvent } from "react";
-import { CircleX, Info, Sparkles, TriangleAlert, type LucideIcon } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ButtonHTMLAttributes,
+  type ReactNode,
+  type SyntheticEvent,
+} from "react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  CircleX,
+  Eye,
+  EyeOff,
+  ExternalLink,
+  GitBranch,
+  Info,
+  Link2,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  TriangleAlert,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import type { PluginMessageDirectiveProps, PluginThreadPanelProps } from "@get-bb/plugin-sdk";
 import { definePluginApp, UrlLink, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
+import { automaticLocalProjectLink } from "./project-linking";
+import type { LocalProjectIdentity } from "./project-linking";
 import { issueBadgeEntries, issueRouteKey, splitProjectSlugs } from "./sentry-core";
 import type {
-  SentryAggregatedIssue,
+  SentryAggregatedIssueWithTriage,
   SentryConnectionHealth,
   SentryConnectionTestResult,
   SentryIssue,
   SentryEventSummary,
   SentryIssueDetail,
+  SentryIssueCard,
+  SentryIssueTriageSummary,
+  SentryIssueWithTriage,
   SentrySafeValue,
   SentryTriageThreadLink,
   SentryProject,
@@ -21,6 +56,112 @@ const dateFormatter = new Intl.DateTimeFormat(undefined, {
   timeStyle: "short",
 });
 const numberFormatter = new Intl.NumberFormat();
+
+const controlClass = "mt-1.5 block w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/30";
+const compactControlClass = "block w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/30";
+const secondaryButtonClass = "inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60";
+const primaryButtonClass = "inline-flex items-center justify-center gap-2 rounded-lg bg-foreground px-3.5 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60";
+const heroButtonClass = "inline-flex items-center justify-center gap-2 rounded-lg border border-background/20 bg-background/10 px-3 py-2 text-sm font-medium text-background transition-colors hover:bg-background/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-background/70 dark:border-foreground/20 dark:bg-foreground/10 dark:text-foreground dark:hover:bg-foreground/20 dark:focus-visible:ring-foreground/70 disabled:cursor-not-allowed disabled:opacity-60";
+const quietButtonClass = "inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60";
+const panelClass = "rounded-2xl border border-border/80 bg-card shadow-sm";
+
+type ActionButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  icon?: LucideIcon;
+  variant?: "primary" | "secondary" | "quiet" | "danger" | "hero";
+};
+
+function ActionButton({ children, className = "", icon: Icon, variant = "secondary", ...props }: ActionButtonProps) {
+  const variantClass = variant === "primary"
+    ? primaryButtonClass
+    : variant === "hero"
+      ? heroButtonClass
+    : variant === "quiet"
+      ? quietButtonClass
+      : variant === "danger"
+        ? secondaryButtonClass.replace("text-foreground", "text-destructive").replace("hover:bg-muted", "hover:bg-destructive/10")
+        : secondaryButtonClass;
+  return (
+    <button {...props} className={`${variantClass} ${className}`.trim()}>
+      {Icon === undefined ? null : <Icon aria-hidden="true" className="size-4 shrink-0" strokeWidth={2} />}
+      {children}
+    </button>
+  );
+}
+
+function SectionHeading({
+  icon: Icon,
+  title,
+  description,
+  action,
+}: {
+  icon?: LucideIcon;
+  title: string;
+  description?: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex min-w-0 items-start gap-3">
+        {Icon === undefined ? null : (
+          <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+            <Icon aria-hidden="true" className="size-4" strokeWidth={2} />
+          </span>
+        )}
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-foreground">{title}</h2>
+          {description === undefined ? null : <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>}
+        </div>
+      </div>
+      {action}
+    </div>
+  );
+}
+
+function EmptyState({
+  icon: Icon = Info,
+  title,
+  description,
+  action,
+}: {
+  icon?: LucideIcon;
+  title: string;
+  description: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className={`${panelClass} border-dashed px-5 py-10 text-center`}>
+      <span className="mx-auto flex size-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+        <Icon aria-hidden="true" className="size-5" strokeWidth={1.8} />
+      </span>
+      <h2 className="mt-4 text-sm font-semibold text-foreground">{title}</h2>
+      <p className="mx-auto mt-1.5 max-w-md text-sm leading-6 text-muted-foreground">{description}</p>
+      {action === undefined ? null : <div className="mt-5 flex justify-center">{action}</div>}
+    </div>
+  );
+}
+
+function MetricCard({
+  label,
+  value,
+  detail,
+  icon: Icon,
+}: {
+  label: string;
+  value: string | number;
+  detail?: string;
+  icon?: LucideIcon;
+}) {
+  return (
+    <div className={`${panelClass} min-w-0 px-4 py-3.5`}>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-medium text-muted-foreground">{label}</p>
+        {Icon === undefined ? null : <Icon aria-hidden="true" className="size-4 text-muted-foreground" strokeWidth={2} />}
+      </div>
+      <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{value}</p>
+      {detail === undefined ? null : <p className="mt-0.5 text-xs text-muted-foreground">{detail}</p>}
+    </div>
+  );
+}
 
 type SentryConnection = {
   id: string;
@@ -39,11 +180,7 @@ type SentryProjectLink = {
   localProjectId: string;
 };
 
-type LocalProject = {
-  id: string;
-  name: string;
-  path: string;
-};
+type LocalProject = LocalProjectIdentity;
 
 type SentryFilters = {
   environment: string;
@@ -78,9 +215,24 @@ const severityLabels: Record<IssueBadgeSeverity, string> = {
   info: "Info",
 };
 const severityBadgeClasses: Record<IssueBadgeSeverity, string> = {
-  error: "bg-destructive/15 text-destructive ring-1 ring-inset ring-destructive/30",
-  warning: "bg-primary/10 text-primary ring-1 ring-inset ring-primary/30",
-  info: "bg-accent/15 text-accent-foreground ring-1 ring-inset ring-accent/30",
+  error: "bg-red-100 text-red-700 ring-1 ring-inset ring-red-200 dark:bg-red-500/15 dark:text-red-300 dark:ring-red-400/30",
+  warning: "bg-amber-100 text-amber-800 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/30",
+  info: "bg-sky-100 text-sky-700 ring-1 ring-inset ring-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-400/30",
+};
+const severityHeroBadgeClasses: Record<IssueBadgeSeverity, string> = {
+  error: "bg-red-500/20 text-red-100 ring-1 ring-inset ring-red-300/40 dark:bg-red-500/20 dark:text-red-200 dark:ring-red-400/40",
+  warning: "bg-amber-500/20 text-amber-100 ring-1 ring-inset ring-amber-300/40 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/40",
+  info: "bg-sky-500/20 text-sky-100 ring-1 ring-inset ring-sky-300/40 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40",
+};
+const severityRailClasses: Record<IssueBadgeSeverity, string> = {
+  error: "bg-red-500 dark:bg-red-400",
+  warning: "bg-amber-500 dark:bg-amber-400",
+  info: "bg-sky-500 dark:bg-sky-400",
+};
+const severitySignalClasses: Record<IssueBadgeSeverity, string> = {
+  error: "border-red-400/30 bg-red-500/15 text-red-100 dark:border-red-400/30 dark:bg-red-500/15 dark:text-red-200",
+  warning: "border-amber-400/30 bg-amber-500/15 text-amber-100 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200",
+  info: "border-sky-400/30 bg-sky-500/15 text-sky-100 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-200",
 };
 const severityIcons: Record<IssueBadgeSeverity, LucideIcon> = {
   error: CircleX,
@@ -96,13 +248,19 @@ type IssueStatusFilter = "all" | "unresolved" | "resolved" | "ignored";
 const defaultIssueStatusFilter: IssueStatusFilter = "unresolved";
 const ALL_PROJECTS_VALUE = "__all_projects__";
 
-type DisplayIssue = SentryIssue | SentryAggregatedIssue;
+type DisplayIssue = SentryIssueWithTriage | SentryAggregatedIssueWithTriage;
 type IssueScope =
   | { kind: "all" }
   | { kind: "target"; connectionId: string; projectSlug: string };
 
-function isAggregatedIssue(issue: DisplayIssue): issue is SentryAggregatedIssue {
+function isAggregatedIssue(issue: DisplayIssue): issue is SentryAggregatedIssueWithTriage {
   return "connectionId" in issue;
+}
+
+function badgeSeverityForIssue(issue: Pick<SentryIssue, "severity">): IssueBadgeSeverity {
+  if (issue.severity === "fatal" || issue.severity === "error") return "error";
+  if (issue.severity === "warning") return "warning";
+  return "info";
 }
 
 function parseIssueRoute(subPath: string): IssueRoute {
@@ -301,6 +459,10 @@ function useIssues(scope: IssueScope | null) {
     void refresh();
   }, [refresh]);
   useRealtime("issues-changed", onIssuesChanged);
+  const onTriageChanged = useCallback(() => {
+    void refresh();
+  }, [refresh]);
+  useRealtime("triage-changed", onTriageChanged);
 
   return { issues, fetchedAt, fromCache, warning, complete, hasMore, error, loading, refresh, loadMore };
 }
@@ -495,6 +657,14 @@ function useTriageThreads(
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    if (!threads.some((thread) => triageThreadStatusPresentation(thread.status).state === "running")) return;
+    const interval = window.setInterval(() => {
+      void refresh();
+    }, 5_000);
+    return () => window.clearInterval(interval);
+  }, [refresh, threads]);
+
   const onTriageChanged = useCallback(() => {
     void refresh();
   }, [refresh]);
@@ -534,6 +704,7 @@ function ConnectionForm({
     Object.fromEntries((connection?.projectLinks ?? []).map((link) => [link.projectSlug, link.localProjectId])),
   );
   const [authToken, setAuthToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [discovering, setDiscovering] = useState(false);
@@ -659,17 +830,15 @@ function ConnectionForm({
   };
 
   return (
-    <form onSubmit={(event) => void save(event)} className="rounded-xl border border-border bg-card p-5 shadow-sm">
-      <div>
-        <h2 className="font-semibold text-foreground">
-          {connection === undefined ? "Add Sentry connection" : "Edit Sentry connection"}
-        </h2>
-        <p className="mt-1 text-sm leading-5 text-muted-foreground">
-          Keep personal and work accounts separate, or add several projects to one organization.
-        </p>
-      </div>
+    <form onSubmit={(event) => void save(event)} className={`${panelClass} p-5 md:p-6`}>
+      <SectionHeading
+        icon={ShieldCheck}
+        title={connection === undefined ? "Add Sentry connection" : "Edit Sentry connection"}
+        description="Keep personal and work accounts separate, or add several projects to one organisation."
+        action={<span className="text-xs text-muted-foreground">Complete the required fields, then test or save.</span>}
+      />
 
-      <div className="mt-5 grid gap-4 sm:grid-cols-2">
+      <div className="mt-6 grid gap-4 border-t border-border/70 pt-5 sm:grid-cols-2">
         <label className="block text-sm font-medium text-foreground" htmlFor="sentry-connection-label">
           Connection name
           <input
@@ -680,22 +849,33 @@ function ConnectionForm({
             onChange={(event) => setLabel(event.target.value)}
             placeholder="Work Sentry"
             required
-            className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+            className={controlClass}
           />
         </label>
 
         <label className="block text-sm font-medium text-foreground" htmlFor="sentry-connection-token">
           Sentry auth token
-          <input
-            id="sentry-connection-token"
-            type="password"
-            autoComplete="new-password"
-            value={authToken}
-            onChange={(event) => setAuthToken(event.target.value)}
-            placeholder={connection?.configured === true ? "Leave blank to keep the saved token" : undefined}
-            required={connection?.configured !== true}
-            className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 font-mono text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
-          />
+          <span className="relative mt-1.5 block">
+            <input
+              id="sentry-connection-token"
+              type={showToken ? "text" : "password"}
+              autoComplete="new-password"
+              value={authToken}
+              onChange={(event) => setAuthToken(event.target.value)}
+              placeholder={connection?.configured === true ? "Leave blank to keep the saved token" : "Paste a read-only token"}
+              required={connection?.configured !== true}
+              className={`${controlClass} pr-11 font-mono`}
+            />
+            <button
+              type="button"
+              aria-label={showToken ? "Hide Sentry auth token" : "Show Sentry auth token"}
+              title={showToken ? "Hide token" : "Show token"}
+              onClick={() => setShowToken((current) => !current)}
+              className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {showToken ? <EyeOff aria-hidden="true" className="size-4" /> : <Eye aria-hidden="true" className="size-4" />}
+            </button>
+          </span>
           <span className="mt-1 block text-xs font-normal text-muted-foreground">
             Use a token with read-only project:read, event:read, and org:read scopes.
           </span>
@@ -710,7 +890,7 @@ function ConnectionForm({
             value={orgSlug}
             onChange={(event) => setOrgSlug(event.target.value)}
             required
-            className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+            className={controlClass}
           />
         </label>
 
@@ -725,20 +905,21 @@ function ConnectionForm({
             placeholder="web\napi\nworker"
             rows={4}
             required
-            className="mt-1.5 block w-full resize-y rounded-md border border-border bg-background px-3 py-2 font-mono text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+            className={`${controlClass} resize-y font-mono`}
           />
           <span className="mt-1 block text-xs font-normal text-muted-foreground">
             Enter one slug per line or separate slugs with commas.
           </span>
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
+            <ActionButton
               type="button"
+              icon={Search}
               onClick={() => void discover()}
               disabled={discovering || saving || testing || removing}
-              className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
+              className="px-2.5 py-1.5 text-xs"
             >
               {discovering ? "Discovering…" : "Discover projects"}
-            </button>
+            </ActionButton>
             <span className="text-xs text-muted-foreground">
               Discovery uses the organization API. Manual slugs remain available for custom variants.
             </span>
@@ -752,14 +933,18 @@ function ConnectionForm({
         )}
 
         {discoveredProjects.length === 0 ? null : (
-          <fieldset className="rounded-lg border border-border p-4 sm:col-span-2">
+          <fieldset className={`${panelClass} p-4 sm:col-span-2`}>
             <legend className="px-1 text-sm font-semibold text-foreground">Select discovered projects</legend>
             <p className="mb-3 text-xs leading-5 text-muted-foreground">
               Select the projects this connection should sync. You can still add a slug manually below.
             </p>
+            <div className="mb-3 flex items-center justify-between gap-3 text-xs text-muted-foreground">
+              <span>{projects.length} selected</span>
+              <span>{discoveredProjects.length} available</span>
+            </div>
             <div className="grid gap-2 sm:grid-cols-2">
               {discoveredProjects.map((project) => (
-                <label key={project.slug} className="flex min-w-0 items-start gap-2 rounded-md border border-border/70 px-3 py-2 text-sm text-foreground">
+                <label key={project.slug} className="flex min-w-0 items-start gap-2 rounded-lg border border-border/70 bg-background/50 px-3 py-2.5 text-sm text-foreground transition-colors has-[:checked]:border-primary/40 has-[:checked]:bg-primary/5">
                   <input
                     type="checkbox"
                     checked={projects.includes(project.slug)}
@@ -785,10 +970,10 @@ function ConnectionForm({
         )}
 
         {projects.length === 0 ? null : (
-          <fieldset className="rounded-lg border border-border p-4 sm:col-span-2">
+          <fieldset className={`${panelClass} p-4 sm:col-span-2`}>
             <legend className="px-1 text-sm font-semibold text-foreground">Link local projects</legend>
             <p className="mb-4 text-xs font-normal leading-5 text-muted-foreground">
-              Link each Sentry project to a local BB checkout to enable the in-app Triage button on its issues.
+              Sentry projects are matched to a unique local checkout by its git origin when possible. Choose a local BB project to create or override a manual link.
             </p>
             {localProjectsLoading ? (
               <p className="text-sm text-muted-foreground">Loading local BB projects…</p>
@@ -800,27 +985,43 @@ function ConnectionForm({
               </p>
             ) : (
               <div className="space-y-3">
-                {projects.map((projectSlug) => (
-                  <label key={projectSlug} className="block text-sm font-medium text-foreground">
-                    <span className="font-mono text-xs">{projectSlug}</span>
-                    <select
-                      aria-label={`Local BB project for Sentry project ${projectSlug}`}
-                      value={projectLinks[projectSlug] ?? ""}
-                      onChange={(event) => {
-                        const value = event.target.value;
-                        setProjectLinks((current) => ({ ...current, [projectSlug]: value }));
-                      }}
-                      className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
-                    >
-                      <option value="">No local project linked</option>
-                      {localProjects.map((localProject) => (
-                        <option key={localProject.id} value={localProject.id}>
-                          {localProject.name} — {localProject.path}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
+                {projects.map((projectSlug) => {
+                  const manualProjectId = projectLinks[projectSlug] ?? "";
+                  const automaticLink = automaticLocalProjectLink(projectSlug, localProjects);
+                  const automaticProject = automaticLink === null
+                    ? null
+                    : localProjects.find((localProject) => localProject.id === automaticLink.localProjectId) ?? null;
+                  return (
+                    <label key={projectSlug} className="block text-sm font-medium text-foreground">
+                      <span className="font-mono text-xs">{projectSlug}</span>
+                      <select
+                        aria-label={`Local BB project for Sentry project ${projectSlug}`}
+                        value={manualProjectId}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setProjectLinks((current) => ({ ...current, [projectSlug]: value }));
+                        }}
+                        className={controlClass}
+                      >
+                        <option value="">No manual link</option>
+                        {localProjects.map((localProject) => (
+                          <option key={localProject.id} value={localProject.id}>
+                            {localProject.name} — {localProject.path}
+                          </option>
+                        ))}
+                      </select>
+                      {manualProjectId !== "" ? (
+                        <span className="mt-1 block text-xs font-normal text-muted-foreground">Manual link saved.</span>
+                      ) : automaticProject === null || automaticLink === null ? (
+                        <span className="mt-1 block text-xs font-normal text-muted-foreground">No unique repository match detected; choose a project manually if needed.</span>
+                      ) : (
+                        <span className="mt-1 block text-xs font-normal text-muted-foreground">
+                          Automatically linked to {automaticProject.name} via <span className="font-mono">{automaticLink.repository}</span>.
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
               </div>
             )}
           </fieldset>
@@ -834,14 +1035,14 @@ function ConnectionForm({
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
             required
-            className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+            className={controlClass}
           />
           <span className="mt-1 block text-xs font-normal text-muted-foreground">
             Use https://sentry.io for Sentry Cloud or your self-hosted Sentry URL.
           </span>
         </label>
 
-        <fieldset className="rounded-lg border border-border p-4">
+        <fieldset className={`${panelClass} p-4`}>
           <legend className="px-1 text-sm font-semibold text-foreground">Issue filters</legend>
           <p className="mb-4 text-xs font-normal leading-5 text-muted-foreground">
             Environment, time range, and query are saved with this connection and control fetched issues. Initial list size only controls visible rows; the page heading summarizes all unresolved cached issues by severity.
@@ -855,7 +1056,7 @@ function ConnectionForm({
                 value={environment}
                 onChange={(event) => setEnvironment(event.target.value)}
                 placeholder="All environments"
-                className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className={controlClass}
               />
             </label>
 
@@ -865,7 +1066,7 @@ function ConnectionForm({
                 id="sentry-connection-time-range"
                 value={timeRange}
                 onChange={(event) => setTimeRange(event.target.value as SentryFilters["timeRange"])}
-                className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className={controlClass}
               >
                 <option value="1h">Last hour</option>
                 <option value="24h">Last 24 hours</option>
@@ -883,7 +1084,7 @@ function ConnectionForm({
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="All issues, or e.g. is:unresolved"
-                className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 font-mono text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className={`${controlClass} font-mono`}
               />
             </label>
 
@@ -893,7 +1094,7 @@ function ConnectionForm({
                 id="sentry-connection-limit"
                 value={limit}
                 onChange={(event) => setLimit(event.target.value as SentryFilters["limit"])}
-                className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className={controlClass}
               >
                 <option value="10">10</option>
                 <option value="20">20</option>
@@ -939,41 +1140,42 @@ function ConnectionForm({
         </div>
       )}
 
-      <div className="mt-5 flex flex-wrap items-center gap-3">
-        <button
+      <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-border/70 pt-5">
+        <ActionButton
           type="button"
+          icon={ShieldCheck}
           onClick={() => void test()}
           disabled={saving || testing || discovering || removing}
-          className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
         >
           {testing ? "Testing…" : "Test connection"}
-        </button>
-        <button
+        </ActionButton>
+        <ActionButton
           type="submit"
+          icon={Check}
+          variant="primary"
           disabled={saving || testing || discovering || removing}
-          className="rounded-md bg-foreground px-3 py-2 text-sm font-medium text-background hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
         >
-          {saving ? "Saving…" : connection === undefined ? "Add connection" : "Save connection"}
-        </button>
+          {saving ? "Saving…" : connection === undefined ? "Add connection" : "Save changes"}
+        </ActionButton>
         {connection === undefined || onRemoved === undefined ? null : (
-          <button
+          <ActionButton
             type="button"
+            icon={TriangleAlert}
+            variant="danger"
             onClick={() => void remove()}
             disabled={saving || testing || discovering || removing}
-            className="rounded-md border border-destructive/50 px-3 py-2 text-sm font-medium text-destructive hover:bg-destructive/10 disabled:cursor-wait disabled:opacity-60"
           >
             {removing ? "Removing…" : "Remove connection"}
-          </button>
+          </ActionButton>
         )}
         {onCancel === undefined ? null : (
-          <button
+          <ActionButton
             type="button"
             onClick={onCancel}
             disabled={saving || testing || discovering || removing}
-            className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
           >
             Cancel
-          </button>
+          </ActionButton>
         )}
       </div>
     </form>
@@ -1010,20 +1212,21 @@ function ConnectionsSettingsSection() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          {state.connections === null
-            ? "Loading connections…"
-            : `${state.connections.length} connection${state.connections.length === 1 ? "" : "s"} configured`}
-        </p>
-        <button
-          type="button"
-          onClick={() => setEditing("new")}
-          className="rounded-md bg-foreground px-3 py-2 text-sm font-medium text-background hover:opacity-90"
-        >
-          Add connection
-        </button>
-      </div>
+      <SectionHeading
+        icon={Settings2}
+        title="Sentry connections"
+        description="Manage accounts, projects, health checks, and local BB links in one place."
+        action={(
+          <ActionButton type="button" icon={Plus} variant="primary" onClick={() => setEditing("new")}>
+            Add connection
+          </ActionButton>
+        )}
+      />
+      <p className="text-xs text-muted-foreground">
+        {state.connections === null
+          ? "Loading connections…"
+          : `${state.connections.length} connection${state.connections.length === 1 ? "" : "s"} configured`}
+      </p>
 
       {state.error === null ? null : (
         <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
@@ -1032,50 +1235,78 @@ function ConnectionsSettingsSection() {
       )}
 
       {state.connections === null ? (
-        <p className="rounded-lg border border-border p-4 text-sm text-muted-foreground">Loading…</p>
+        <EmptyState
+          icon={RefreshCw}
+          title="Loading connections"
+          description="Reading your saved Sentry connections and their latest health state."
+        />
       ) : state.connections.length === 0 ? (
-        <p className="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
-          No Sentry connections yet. Add one here for a personal or work account.
-        </p>
+        <EmptyState
+          icon={Link2}
+          title="No Sentry connections yet"
+          description="Add your first connection to discover projects and start a local issues inbox."
+          action={(
+            <ActionButton type="button" icon={Plus} variant="primary" onClick={() => setEditing("new")}>
+              Add connection
+            </ActionButton>
+          )}
+        />
       ) : (
         <div className="space-y-3">
           {state.connections.map((connection) => (
-            <article key={connection.id} className="flex flex-wrap items-start justify-between gap-4 rounded-lg border border-border bg-card p-4">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="font-medium text-foreground">{connection.label}</h3>
-                  <span className={"rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide " + healthClass(connection)}>
-                    {healthLabel(connection)}
+            <article key={connection.id} className={`${panelClass} p-5 transition-colors hover:border-ring/60`}>
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="flex min-w-0 items-start gap-3">
+                  <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                    {connection.configured ? <ShieldCheck aria-hidden="true" className="size-4" /> : <TriangleAlert aria-hidden="true" className="size-4" />}
                   </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-semibold text-foreground">{connection.label}</h3>
+                      <span className={"rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide " + healthClass(connection)}>
+                        {healthLabel(connection)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      <span className="font-mono">{connection.orgSlug}</span> · {connection.projectSlugs.length} project{connection.projectSlugs.length === 1 ? "" : "s"}
+                    </p>
+                  </div>
                 </div>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {connection.orgSlug} · {connection.projectSlugs.length} project{connection.projectSlugs.length === 1 ? "" : "s"}
-                </p>
-                <p className="mt-2 break-words font-mono text-xs text-muted-foreground">
-                  {connection.projectSlugs.join(" · ")}
-                </p>
-                <div className="mt-3 space-y-1 text-xs text-muted-foreground">
+                <ActionButton type="button" icon={Settings2} onClick={() => setEditing(connection.id)}>
+                  Edit connection
+                </ActionButton>
+              </div>
+
+              <div className="mt-5 grid gap-4 border-t border-border/70 pt-4 sm:grid-cols-[minmax(0,1fr)_minmax(12rem,0.7fr)]">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Projects</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {connection.projectSlugs.map((projectSlug) => (
+                      <span key={projectSlug} className="max-w-full truncate rounded-md bg-muted px-2 py-1 font-mono text-xs text-foreground" title={projectSlug}>
+                        {projectSlug}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1 text-xs text-muted-foreground">
+                  <p className="flex items-center gap-1.5"><Link2 aria-hidden="true" className="size-3.5" /> {connection.projectLinks.length} manual local link{connection.projectLinks.length === 1 ? "" : "s"}</p>
                   <p>Last successful sync: {healthTime(connection.health.lastSuccessfulSync)}</p>
                   <p>Last tested: {healthTime(connection.health.lastTestedAt)}</p>
+                </div>
+              </div>
+
+              {connection.health.lastFailure === null && connection.health.failedProjects.length === 0 ? null : (
+                <div className="mt-4 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  {connection.health.failedProjects.length === 0 ? null : (
+                    <p>Failed projects: <span className="font-mono">{connection.health.failedProjects.join(", ")}</span></p>
+                  )}
                   {connection.health.lastFailure === null ? null : (
-                    <p title={connection.health.lastFailure.message}>
+                    <p className={connection.health.failedProjects.length === 0 ? "" : "mt-1"} title={connection.health.lastFailure.message}>
                       Last failure: {healthTime(connection.health.lastFailure.at)} · {connection.health.lastFailure.message}
                     </p>
                   )}
-                  {connection.health.failedProjects.length === 0 ? null : (
-                    <p>
-                      Failed projects: <span className="font-mono">{connection.health.failedProjects.join(", ")}</span>
-                    </p>
-                  )}
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditing(connection.id)}
-                className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted"
-              >
-                Edit
-              </button>
+              )}
             </article>
           ))}
         </div>
@@ -1108,13 +1339,39 @@ function SetupPage({
 }) {
   return (
     <div className="h-full min-h-0 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 p-4 md:p-8">
-        <div>
-          <p className="text-sm font-medium text-muted-foreground">Sentry Issues</p>
-          <h1 className="mt-2 text-2xl font-semibold text-foreground">Connect your Sentry projects</h1>
-          <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            Add a named connection for personal, work, or any other Sentry account. Each connection can include multiple projects.
-          </p>
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 bg-muted/20 p-4 md:p-8">
+        <div className="relative overflow-hidden rounded-2xl border border-foreground/10 bg-foreground p-5 text-background shadow-md dark:border-foreground/15 dark:bg-[#171a21] dark:text-foreground md:p-7">
+          <span className="pointer-events-none absolute -right-16 -top-24 size-64 rounded-full border-[24px] border-primary/15" aria-hidden="true" />
+          <div className="relative flex items-start gap-4">
+            <span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-background text-foreground dark:bg-foreground dark:text-background">
+              <ShieldCheck aria-hidden="true" className="size-5" strokeWidth={2} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-background/60 dark:text-foreground/60">Sentry / first connection</p>
+              <h1 className="mt-2 text-2xl font-semibold tracking-tight md:text-3xl">Turn Sentry noise into work you can trust</h1>
+              <p className="mt-3 max-w-2xl text-sm leading-6 text-background/70 dark:text-foreground/70">
+                Add a read-only connection, choose the projects you care about, and anchor triage to the matching local BB checkout.
+              </p>
+            </div>
+          </div>
+          <div className="relative mt-7 grid gap-2 border-t border-background/10 pt-5 dark:border-foreground/10 sm:grid-cols-3">
+            {[
+              { icon: Link2, title: "Connect", description: "Add a read-only Sentry token." },
+                { icon: Search, title: "Choose", description: "Discover or enter project slugs." },
+                { icon: GitBranch, title: "Triage", description: "Link a local BB project." },
+              ].map(({ icon: Icon, title, description }, index) => (
+              <div key={title} className="rounded-xl border border-background/10 bg-background/10 p-3.5 dark:border-foreground/10 dark:bg-foreground/10">
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <span className="flex size-7 items-center justify-center rounded-lg bg-background/10 text-background/80 dark:bg-foreground/10 dark:text-foreground/80">
+                    <Icon aria-hidden="true" className="size-3.5" />
+                  </span>
+                  <span className="text-[11px] text-background/50 dark:text-foreground/50">0{index + 1}</span>
+                  {title}
+                </div>
+                <p className="mt-2 text-xs leading-5 text-background/60 dark:text-foreground/60">{description}</p>
+              </div>
+            ))}
+          </div>
         </div>
 
         {error === null ? null : (
@@ -1129,14 +1386,15 @@ function SetupPage({
           onSaved={refresh}
         />
 
-        <button
+        <ActionButton
           type="button"
+          icon={RefreshCw}
           onClick={() => void refresh()}
           disabled={loading}
-          className="self-start rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
+          className="self-start"
         >
           {loading ? "Checking…" : "Check connections"}
-        </button>
+        </ActionButton>
       </div>
     </div>
   );
@@ -1165,68 +1423,562 @@ function issueStatusTone(status: string) {
   }
 }
 
+type TriageCardStatus = "not-started" | "running" | "complete" | "failed" | "recorded";
+
+const triageCardStatusClasses: Record<TriageCardStatus, string> = {
+  "not-started": "bg-muted/70 text-muted-foreground ring-1 ring-inset ring-border",
+  running: "bg-amber-100 text-amber-800 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/30",
+  complete: "bg-emerald-100 text-emerald-800 ring-1 ring-inset ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/30",
+  failed: "bg-red-100 text-red-700 ring-1 ring-inset ring-red-200 dark:bg-red-500/15 dark:text-red-300 dark:ring-red-400/30",
+  recorded: "bg-sky-100 text-sky-700 ring-1 ring-inset ring-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-400/30",
+};
+
+const triageCardStatusIcons: Record<TriageCardStatus, LucideIcon> = {
+  "not-started": Sparkles,
+  running: RefreshCw,
+  complete: Check,
+  failed: TriangleAlert,
+  recorded: Sparkles,
+};
+
+function triageCardStatus(summary: SentryIssueTriageSummary): TriageCardStatus {
+  const status = summary.lastStatus?.toLowerCase().replace(/[\s_-]+/gu, "") ?? "";
+  if (summary.isRunning || ["starting", "running", "queued", "pending", "working", "inprogress", "processing", "active", "stopping", "provisioning", "waitingforhost", "hostreconnecting"].includes(status)) {
+    return "running";
+  }
+  if (["error", "failed", "failure", "cancelled", "canceled", "stopped", "interrupted"].includes(status)) {
+    return "failed";
+  }
+  if (["completed", "complete", "success", "succeeded", "done", "finished"].includes(status)) {
+    return "complete";
+  }
+  return summary.runCount === 0 ? "not-started" : "recorded";
+}
+
+function TriageStatusBadge({ summary }: { summary: SentryIssueTriageSummary }) {
+  const status = triageCardStatus(summary);
+  const Icon = triageCardStatusIcons[status];
+  const runSuffix = summary.runCount > 1 ? ` · ${summary.runCount} runs` : "";
+  const label = status === "not-started"
+    ? "Triage not started"
+    : status === "running"
+      ? "Triage running"
+      : status === "complete"
+        ? `Triage complete${runSuffix}`
+        : status === "failed"
+          ? `Triage failed${runSuffix}`
+          : `Triage run recorded${runSuffix}`;
+  const details = [
+    summary.lastRunAt === null ? null : `Last run ${formatDate(summary.lastRunAt)}`,
+    summary.lastStatus === null ? null : `Latest thread status: ${summary.lastStatus}`,
+  ].filter((detail): detail is string => detail !== null);
+  const accessibleLabel = details.length === 0 ? label : `${label}. ${details.join(". ")}.`;
+  return (
+    <span
+      aria-label={accessibleLabel}
+      className={"inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-semibold leading-none " + triageCardStatusClasses[status]}
+      title={accessibleLabel}
+    >
+      <Icon aria-hidden="true" className={"size-3.5 shrink-0 " + (status === "running" ? "motion-safe:animate-spin" : "")} strokeWidth={2.25} />
+      {label}
+    </span>
+  );
+}
+
+type SentryIssueDirectiveTarget = {
+  connectionId: string;
+  projectSlug: string;
+  issueId: string;
+};
+
+type SentryIssueCardState =
+  | { kind: "loading" }
+  | { kind: "found"; card: SentryIssueCard }
+  | { kind: "not-found" }
+  | { kind: "error" };
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function boundedIssueReferenceValue(value: unknown, limit: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" || trimmed.length > limit ? null : trimmed;
+}
+
+function parseSentryIssueTargetValues(values: {
+  connectionId: unknown;
+  projectSlug: unknown;
+  issueId: unknown;
+}): SentryIssueDirectiveTarget | null {
+  const connectionId = boundedIssueReferenceValue(values.connectionId, 80);
+  const projectSlug = boundedIssueReferenceValue(values.projectSlug, 200);
+  const issueId = boundedIssueReferenceValue(values.issueId, 200);
+  return connectionId === null || projectSlug === null || issueId === null
+    ? null
+    : { connectionId, projectSlug, issueId };
+}
+
+function readIssueReferenceAttribute(
+  attributes: Readonly<Record<string, string>>,
+  names: readonly string[],
+  limit: number,
+): string | null {
+  for (const name of names) {
+    if (name in attributes) return boundedIssueReferenceValue(attributes[name], limit);
+  }
+  return null;
+}
+
+function parseSentryIssueDirective(
+  attributes: Readonly<Record<string, string>>,
+): SentryIssueDirectiveTarget | null {
+  return parseSentryIssueTargetValues({
+    connectionId: readIssueReferenceAttribute(attributes, ["connection", "connectionId"], 80),
+    projectSlug: readIssueReferenceAttribute(attributes, ["project", "projectSlug"], 200),
+    issueId: readIssueReferenceAttribute(attributes, ["issue", "issueId"], 200),
+  });
+}
+
+function parseSentryIssuePanelParams(params: unknown): SentryIssueDirectiveTarget | null {
+  if (!isRecordValue(params)) return null;
+  return parseSentryIssueTargetValues({
+    connectionId: params.connectionId,
+    projectSlug: params.projectSlug,
+    issueId: params.issueId,
+  });
+}
+
+function issueCardSignalMatches(
+  payload: unknown,
+  target: SentryIssueDirectiveTarget,
+): boolean {
+  if (!isRecordValue(payload)) return true;
+  const checks: Array<[string, string]> = [
+    ["connectionId", target.connectionId],
+    ["projectSlug", target.projectSlug],
+    ["issueId", target.issueId],
+  ];
+  return checks.every(([key, expected]) => {
+    const value = payload[key];
+    return typeof value !== "string" || value === expected;
+  });
+}
+
+function useSentryIssueCard(target: SentryIssueDirectiveTarget | null): {
+  state: SentryIssueCardState;
+  retry: () => void;
+} {
+  const rpc = useRpc<typeof rpcContract>();
+  const [state, setState] = useState<SentryIssueCardState>({ kind: "loading" });
+  const connectionId = target?.connectionId ?? null;
+  const projectSlug = target?.projectSlug ?? null;
+  const issueId = target?.issueId ?? null;
+  const requestId = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const request = ++requestId.current;
+    if (connectionId === null || projectSlug === null || issueId === null) {
+      setState({ kind: "error" });
+      return;
+    }
+    try {
+      const card = await rpc.call("getIssueCard", {
+        connectionId,
+        projectSlug,
+        issueId,
+      });
+      if (request !== requestId.current) return;
+      setState({ kind: "found", card });
+    } catch (cause) {
+      if (request !== requestId.current) return;
+      setState({ kind: cause instanceof Error && /not found|does not exist/iu.test(cause.message) ? "not-found" : "error" });
+    }
+  }, [connectionId, issueId, projectSlug, rpc]);
+
+  useEffect(() => {
+    setState({ kind: "loading" });
+    void refresh();
+  }, [refresh]);
+
+  const onChanged = useCallback((payload: unknown) => {
+    if (
+      connectionId !== null &&
+      projectSlug !== null &&
+      issueId !== null &&
+      issueCardSignalMatches(payload, { connectionId, projectSlug, issueId })
+    ) {
+      void refresh();
+    }
+  }, [connectionId, issueId, projectSlug, refresh]);
+  useRealtime("issues-changed", onChanged);
+  useRealtime("triage-changed", onChanged);
+  useRealtime("connections-changed", onChanged);
+
+  const retry = useCallback(() => {
+    void refresh();
+  }, [refresh]);
+  return { state, retry };
+}
+
+function SentryIssueCardShell({
+  severity,
+  dashed = false,
+  children,
+}: {
+  severity?: IssueBadgeSeverity;
+  dashed?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`relative my-3 overflow-hidden rounded-xl border bg-card shadow-sm ${
+      dashed
+        ? "border-dashed border-border"
+        : "border-border transition-colors hover:border-foreground/20 hover:shadow-md"
+    }`}>
+      {severity === undefined ? null : (
+        <span className={`absolute inset-y-0 left-0 w-1 ${severityRailClasses[severity]}`} aria-hidden="true" />
+      )}
+      <div className={severity === undefined ? "" : "pl-1"}>{children}</div>
+    </div>
+  );
+}
+
+function SentryIssueDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
+  const navigate = useBbNavigate();
+  const target = parseSentryIssueDirective(attributes);
+  const fallbackTitle = attributes.title?.trim() || null;
+  const { state, retry } = useSentryIssueCard(target);
+
+  if (target === null) {
+    return (
+      <div className="my-3 rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+        Invalid Sentry issue link. Expected connection, project, and issue identifiers.
+      </div>
+    );
+  }
+
+  if (state.kind === "loading") {
+    return (
+      <SentryIssueCardShell>
+        <div role="status" aria-label={`Loading Sentry issue ${target.issueId}`} className="flex min-w-0 items-center gap-2 px-3 py-3">
+          <span className="size-3.5 shrink-0 animate-pulse rounded-full bg-muted" aria-hidden="true" />
+          <span className="shrink-0 font-mono text-xs text-muted-foreground">{target.issueId}</span>
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-muted-foreground">
+            {fallbackTitle ?? "Loading Sentry issue…"}
+          </span>
+        </div>
+      </SentryIssueCardShell>
+    );
+  }
+
+  if (state.kind === "not-found") {
+    return (
+      <SentryIssueCardShell dashed>
+        <div className="flex min-w-0 items-center gap-2 px-3 py-3">
+          <CircleX aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <span className="shrink-0 font-mono text-xs text-muted-foreground">{target.issueId}</span>
+          <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+            {fallbackTitle ? `${fallbackTitle} · not found` : "Sentry issue not found or no longer available"}
+          </span>
+          <ActionButton type="button" variant="quiet" onClick={() => navigate.toPluginPanel("issues", { subPath: "" })}>
+            Open issues
+          </ActionButton>
+        </div>
+      </SentryIssueCardShell>
+    );
+  }
+
+  if (state.kind === "error") {
+    return (
+      <SentryIssueCardShell dashed>
+        <div className="flex min-w-0 items-center gap-2 px-3 py-3">
+          <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <span className="shrink-0 font-mono text-xs text-muted-foreground">{target.issueId}</span>
+          <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">Couldn’t load this Sentry issue</span>
+          <ActionButton type="button" variant="quiet" onClick={retry}>Retry</ActionButton>
+        </div>
+      </SentryIssueCardShell>
+    );
+  }
+
+  const { card } = state;
+  const issue = card.issue;
+  const severity = badgeSeverityForIssue(issue);
+  const SeverityIcon = severityIcons[severity];
+  const tone = issueStatusTone(issue.status);
+  const openInSidePanel = () => {
+    const opened = navigate.openThreadPanel({
+      actionId: "issue",
+      title: issue.shortId,
+      params: target,
+    });
+    if (!opened) {
+      navigate.toPluginPanel("issues", { subPath: issueSubPath(target.connectionId, target.projectSlug, target.issueId) });
+    }
+  };
+  const openFullIssue = () => {
+    navigate.toPluginPanel("issues", { subPath: issueSubPath(target.connectionId, target.projectSlug, target.issueId) });
+  };
+  const accessibleLabel = `View Sentry issue ${issue.shortId}: ${issue.title}, ${severityLabels[severity].toLowerCase()}, ${card.connectionLabel} / ${card.projectSlug}`;
+
+  return (
+    <SentryIssueCardShell severity={severity}>
+      <button
+        type="button"
+        className="block w-full rounded-none border-0 bg-transparent p-3.5 text-left transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:p-4"
+        aria-label={accessibleLabel}
+        onClick={openInSidePanel}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-semibold uppercase tracking-wide ${severityBadgeClasses[severity]}`}>
+                <SeverityIcon aria-hidden="true" className="size-3.5" strokeWidth={2.25} />
+                {severityLabels[severity]}
+              </span>
+              <span className={`text-xs font-semibold uppercase tracking-wide ${tone.text}`}>{issue.status}</span>
+              <span className="font-mono text-xs text-muted-foreground">{issue.shortId}</span>
+            </div>
+            <p className="mt-2 break-words text-sm font-semibold leading-5 text-foreground">{issue.title}</p>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              <span className="font-medium">{card.connectionLabel}</span> · <span className="font-mono">{card.projectSlug}</span>
+              {issue.culprit === null ? null : <span className="font-mono"> · {issue.culprit}</span>}
+            </p>
+          </div>
+          <ChevronRight aria-hidden="true" className="mt-1 size-4 shrink-0 text-muted-foreground" strokeWidth={2} />
+        </div>
+      </button>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/20 px-3.5 py-2.5 sm:px-4">
+        <span className="text-xs text-muted-foreground">{numberFormatter.format(issue.count)} event{issue.count === 1 ? "" : "s"} · last seen {formatDate(issue.lastSeen)}</span>
+        <div className="flex shrink-0 items-center gap-2">
+          <TriageStatusBadge summary={issue.triage} />
+          {issue.permalink === null ? (
+            <button
+              type="button"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label={`Open ${issue.shortId} in Sentry Issues`}
+              title={`Open ${issue.shortId} in Sentry Issues`}
+              onClick={openFullIssue}
+            >
+              <ExternalLink aria-hidden="true" className="size-3.5" />
+            </button>
+          ) : (
+            <UrlLink
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              href={issue.permalink}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={`Open ${issue.shortId} in Sentry`}
+              title={`Open ${issue.shortId} in Sentry`}
+            >
+              <ExternalLink aria-hidden="true" className="size-3.5" />
+            </UrlLink>
+          )}
+        </div>
+      </div>
+    </SentryIssueCardShell>
+  );
+}
+
+function triageThreadStatusPresentation(status: string | null): {
+  state: TriageCardStatus;
+  label: string;
+} {
+  const state = triageCardStatus({
+    isRunning: false,
+    runCount: 1,
+    lastRunAt: null,
+    lastStatus: status,
+  });
+  const normalized = status?.toLowerCase().replace(/[\s_-]+/gu, "") ?? "";
+  if (state === "running") return { state, label: normalized === "stopping" ? "Stopping" : "Running" };
+  if (state === "failed") return { state, label: "Failed" };
+  if (state === "complete") return { state, label: "Complete" };
+  if (normalized === "idle") return { state, label: "Idle" };
+  return { state, label: status === null ? "Linked" : "Recorded" };
+}
+
+function TriageThreadStatus({ status }: { status: string | null }) {
+  const presentation = triageThreadStatusPresentation(status);
+  const Icon = triageCardStatusIcons[presentation.state];
+  const accessibleLabel = status === null
+    ? presentation.label
+    : `${presentation.label}. Latest BB status: ${status}.`;
+  return (
+    <span
+      aria-label={accessibleLabel}
+      className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-semibold leading-none ${triageCardStatusClasses[presentation.state]}`}
+      title={accessibleLabel}
+    >
+      <Icon aria-hidden="true" className={`size-3.5 shrink-0 ${presentation.state === "running" ? "motion-safe:animate-spin" : ""}`} strokeWidth={2.25} />
+      {presentation.label}
+    </span>
+  );
+}
+
+type TriageCounterKey = "ready" | "running" | "triaged" | "failed";
+type TriageCounterCounts = Record<TriageCounterKey, number>;
+
+const emptyTriageCounterCounts: TriageCounterCounts = {
+  ready: 0,
+  running: 0,
+  triaged: 0,
+  failed: 0,
+};
+
+function countTriageStates(issues: readonly DisplayIssue[]): TriageCounterCounts {
+  return issues.reduce<TriageCounterCounts>((counts, issue) => {
+    const status = triageCardStatus(issue.triage);
+    if (status === "not-started") counts.ready += 1;
+    else if (status === "running") counts.running += 1;
+    else if (status === "failed") counts.failed += 1;
+    else counts.triaged += 1;
+    return counts;
+  }, { ...emptyTriageCounterCounts });
+}
+
+const triageCounterMeta: Array<{
+  key: TriageCounterKey;
+  label: string;
+  detail: string;
+  icon: LucideIcon;
+  className: string;
+}> = [
+  {
+    key: "ready",
+    label: "Ready to triage",
+    detail: "No run yet",
+    icon: Sparkles,
+    className: "border-border/80 bg-muted/35 text-muted-foreground",
+  },
+  {
+    key: "running",
+    label: "Triage running",
+    detail: "Active run",
+    icon: RefreshCw,
+    className: "border-primary/25 bg-primary/10 text-primary",
+  },
+  {
+    key: "triaged",
+    label: "Triaged",
+    detail: "Completed or recorded",
+    icon: Check,
+    className: "border-accent/30 bg-accent/10 text-accent-foreground",
+  },
+  {
+    key: "failed",
+    label: "Failed",
+    detail: "Needs another look",
+    icon: TriangleAlert,
+    className: "border-destructive/30 bg-destructive/10 text-destructive",
+  },
+];
+
+function TriageQueueCounters({ counts, total }: { counts: TriageCounterCounts; total: number }) {
+  return (
+    <section aria-label="Triage overview" className={`${panelClass} overflow-hidden`}>
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/70 bg-muted/20 px-4 py-3.5">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground text-background">
+            <Sparkles aria-hidden="true" className="size-4" strokeWidth={2} />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-foreground">Triage overview</h2>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">A quick read of the triage state for this issue view.</p>
+          </div>
+        </div>
+        <span className="rounded-full border border-border bg-background px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
+          {numberFormatter.format(total)} loaded
+        </span>
+      </div>
+      <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-4">
+        {triageCounterMeta.map(({ key, label, detail, icon: Icon, className }) => (
+          <div key={key} className={`rounded-xl border px-3.5 py-3 ${className}`}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold leading-5">{label}</p>
+                <p className="mt-0.5 text-[11px] opacity-75">{detail}</p>
+              </div>
+              <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0" strokeWidth={2.1} />
+            </div>
+            <p className="mt-2 text-2xl font-semibold tabular-nums tracking-tight" aria-label={`${label}: ${counts[key]}`}>
+              {numberFormatter.format(counts[key])}
+            </p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function IssueRow({ issue, onOpen }: { issue: DisplayIssue; onOpen: () => void }) {
   const tone = issueStatusTone(issue.status);
   const aggregated = isAggregatedIssue(issue);
+  const severity = badgeSeverityForIssue(issue);
+  const SeverityIcon = severityIcons[severity];
   return (
-    <article className="rounded-xl border border-border bg-card p-4">
+    <article className={`${panelClass} group relative overflow-hidden transition-all hover:-translate-y-px hover:border-foreground/20 hover:shadow-md`}>
+      <span className={"absolute inset-y-0 left-0 w-1 " + severityRailClasses[severity]} aria-hidden="true" />
       <button
         type="button"
-        className="block w-full cursor-pointer appearance-none rounded-lg border-0 bg-transparent p-0 text-left font-inherit transition-colors hover:bg-accent/50 focus:outline-none focus:ring-2 focus:ring-ring"
+        className="block w-full cursor-pointer appearance-none rounded-none border-0 bg-transparent p-4 pl-5 text-left font-inherit transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:p-5"
         aria-label={"View Sentry issue " + issue.shortId + ": " + issue.title}
         onClick={onOpen}
       >
-        <div className="flex items-start gap-3">
-          <span className={"mt-1.5 size-2.5 shrink-0 rounded-full " + tone.dot} aria-hidden="true" />
+        <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            {aggregated ? (
-              <p className="mb-1 truncate text-xs font-medium text-muted-foreground" title={issue.connectionLabel + " · " + issue.orgSlug + " / " + issue.projectSlug}>
-                {issue.connectionLabel} · <span className="font-mono">{issue.orgSlug} / {issue.projectSlug}</span>
-              </p>
-            ) : null}
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-              <span className={"font-semibold uppercase tracking-wide " + tone.text}>{issue.status}</span>
-              <span className="font-mono text-muted-foreground">{issue.shortId}</span>
-              <span className="text-muted-foreground">
-                {numberFormatter.format(issue.count)} event{issue.count === 1 ? "" : "s"}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={"inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-semibold uppercase tracking-wide " + severityBadgeClasses[severity]}>
+                <SeverityIcon aria-hidden="true" className="size-3.5" strokeWidth={2.25} />
+                {severityLabels[severity]}
               </span>
+              <span className={"font-semibold text-xs uppercase tracking-wide " + tone.text}>{issue.status}</span>
+              <span className="font-mono text-xs text-muted-foreground">{issue.shortId}</span>
+              {aggregated ? (
+                <span className="max-w-full truncate rounded-md border border-border/70 px-2 py-1 text-[11px] text-muted-foreground" title={issue.connectionLabel + " · " + issue.orgSlug + " / " + issue.projectSlug}>
+                  {issue.connectionLabel} · <span className="font-mono">{issue.projectSlug}</span>
+                </span>
+              ) : null}
             </div>
-            <h2 className="mt-2 break-words text-base font-semibold text-foreground">{issue.title}</h2>
+            <h2 className="mt-3 break-words text-[15px] font-semibold leading-6 text-foreground transition-colors group-hover:text-primary sm:text-base">
+              {issue.title}
+            </h2>
             {issue.culprit === null ? null : (
               <p className="mt-1 truncate font-mono text-xs text-muted-foreground">{issue.culprit}</p>
             )}
           </div>
-          <span className="pt-0.5 text-lg leading-none text-muted-foreground" aria-hidden="true">›</span>
-        </div>
-        <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 border-t border-border/70 pt-3 text-xs text-muted-foreground">
-          <span>Last seen {formatDate(issue.lastSeen)}</span>
-          <span>First seen {formatDate(issue.firstSeen)}</span>
-          {issue.environments.length > 0 ? <span>{issue.environments.join(", ")}</span> : null}
-        </div>
-        {issue.topTags.length > 0 ? (
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {issue.topTags.map((tag) => (
-              <span
-                key={`${tag.key}:${tag.value}`}
-                className="max-w-full truncate rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground"
-                title={`${tag.key}: ${tag.value}`}
-              >
-                {tag.key}: {tag.value}
-              </span>
-            ))}
+          <div className="hidden shrink-0 text-right sm:block">
+            <p className="text-2xl font-semibold tabular-nums tracking-tight text-foreground">{numberFormatter.format(issue.count)}</p>
+            <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">event{issue.count === 1 ? "" : "s"}</p>
+            <p className="mt-2 text-xs text-muted-foreground">Last seen {formatDate(issue.lastSeen)}</p>
           </div>
-        ) : null}
+        </div>
       </button>
-      {issue.permalink === null ? null : (
-        <UrlLink
-          className="mt-3 inline-block text-xs font-medium text-foreground underline underline-offset-4 hover:text-muted-foreground"
-          href={issue.permalink}
-          target="_blank"
-          rel="noreferrer"
-        >
-          Open in Sentry ↗
-        </UrlLink>
-      )}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 bg-muted/20 px-5 py-2.5 pl-6 text-xs text-muted-foreground">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="sm:hidden font-medium text-foreground">{numberFormatter.format(issue.count)} event{issue.count === 1 ? "" : "s"}</span>
+          <span>First seen {formatDate(issue.firstSeen)}</span>
+          {issue.environments.length > 0 ? <span className="truncate">{issue.environments.join(", ")}</span> : <span>No environment</span>}
+          {issue.topTags.length > 0 ? <span>{issue.topTags.length} tag{issue.topTags.length === 1 ? "" : "s"}</span> : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <TriageStatusBadge summary={issue.triage} />
+          {issue.permalink === null ? null : (
+            <UrlLink
+              className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 font-medium text-foreground underline underline-offset-4 hover:bg-muted hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              href={issue.permalink}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <ExternalLink aria-hidden="true" className="size-3.5" />
+              Open in Sentry
+            </UrlLink>
+          )}
+          <ChevronRight aria-hidden="true" className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" strokeWidth={2} />
+        </div>
+      </div>
     </article>
   );
 }
@@ -1484,7 +2236,7 @@ function useIssueBadge(): IssueBadgeData | null {
   );
 }
 
-function IssueBadge() {
+function IssueBadge({ dark = false }: { dark?: boolean }) {
   const badge = useIssueBadge();
 
   if (badge === null) {
@@ -1519,7 +2271,7 @@ function IssueBadge() {
             key={severity}
             className={
               "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-semibold leading-none " +
-              severityBadgeClasses[severity] +
+              (dark ? severityHeroBadgeClasses[severity] : severityBadgeClasses[severity]) +
               (count === 0 ? " opacity-75" : "")
             }
             title={`${severityLabels[severity]}: ${count}`}
@@ -1530,7 +2282,7 @@ function IssueBadge() {
           </span>
         );
       })}
-      {badge.error ? <span aria-hidden="true" className="px-px text-destructive">!</span> : null}
+      {badge.error ? <span aria-hidden="true" className={"px-px " + (dark ? "text-primary" : "text-destructive")}>!</span> : null}
     </span>
   );
 }
@@ -1571,10 +2323,11 @@ function IssuesPage({
   onOpenIssue: (connection: SentryConnection, projectSlug: string, issue: SentryIssue) => void;
 }) {
   const [activeConnectionId, setActiveConnectionId] = useState(connections[0]?.id ?? "");
-  const [allProjectsSelected, setAllProjectsSelected] = useState(false);
+  const [allProjectsSelected, setAllProjectsSelected] = useState(true);
   const [projectSlug, setProjectSlug] = useState(connections[0]?.projectSlugs[0] ?? "");
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [search, setSearch] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [statusFilter, setStatusFilter] = useState<IssueStatusFilter>(defaultIssueStatusFilter);
   const [environmentFilter, setEnvironmentFilter] = useState("all");
   const [displayLimit, setDisplayLimit] = useState(Number.parseInt(defaultFilters.limit, 10));
@@ -1618,12 +2371,17 @@ function IssuesPage({
   const visibleIssues = filteredIssues?.slice(0, displayLimit) ?? [];
   const canShowMoreCached = filteredIssues !== null && filteredIssues.length > displayLimit;
   const canLoadMore = canShowMoreCached || issues.hasMore;
-  const hasListFilters = normalizedSearch !== "" || statusFilter !== "all" || environmentFilter !== "all";
+  const hasListFilters = normalizedSearch !== "" || statusFilter !== defaultIssueStatusFilter || environmentFilter !== "all";
   const activeIssueCount = visibleIssues.filter((issue) => {
     const status = issue.status.toLowerCase();
     return status !== "resolved" && status !== "ignored";
   }).length;
   const visibleEventCount = visibleIssues.reduce((total, issue) => total + issue.count, 0);
+  const visibleSeverityCounts = visibleIssues.reduce<Record<IssueBadgeSeverity, number>>((counts, issue) => {
+    counts[badgeSeverityForIssue(issue)] += 1;
+    return counts;
+  }, { error: 0, warning: 0, info: 0 });
+  const triageCounts = filteredIssues === null ? null : countTriageStates(filteredIssues);
 
 
   useEffect(() => {
@@ -1651,6 +2409,17 @@ function IssuesPage({
     setEnvironmentFilter("all");
   }, [activeConnectionId, allProjectsSelected, selectedProjectSlug]);
 
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (event.key !== "/" || target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.tagName === "SELECT") return;
+      event.preventDefault();
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
+
   const saveComplete = async () => {
     setEditing(null);
     await refreshConnections();
@@ -1674,42 +2443,85 @@ function IssuesPage({
 
   return (
     <div className="h-full min-h-0 overflow-y-auto">
-      <div className="mx-auto w-full max-w-4xl space-y-4 p-4 md:p-5">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-muted-foreground">Sentry</p>
-            <div className="mt-1 flex flex-wrap items-center gap-3">
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground">Issues</h1>
-              <IssueBadge />
+      <div className="mx-auto w-full max-w-6xl space-y-5 bg-muted/20 p-4 md:p-6">
+        <section className="relative overflow-hidden rounded-2xl border border-foreground/10 bg-foreground p-5 text-background shadow-md dark:border-foreground/15 dark:bg-[#171a21] dark:text-foreground md:p-6">
+          <span className="pointer-events-none absolute -right-20 -top-24 size-72 rounded-full border-[28px] border-destructive/15" aria-hidden="true" />
+          <span className="pointer-events-none absolute bottom-[-4.5rem] right-24 size-40 rounded-full bg-primary/10 blur-2xl" aria-hidden="true" />
+          <div className="relative grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-background/60 dark:text-foreground/60">
+                <span className="flex size-7 items-center justify-center rounded-lg bg-destructive text-background dark:text-foreground">
+                  <CircleX aria-hidden="true" className="size-4" strokeWidth={2.25} />
+                </span>
+                Sentry / signal desk
+              </div>
+              <div className="mt-5 flex flex-wrap items-center gap-3">
+                <h1 className="text-3xl font-semibold tracking-tight md:text-4xl">
+                  {activeIssueCount > 0 ? `${activeIssueCount} signals need attention` : "Your issue inbox"}
+                </h1>
+                <IssueBadge dark />
+              </div>
+              <p className="mt-3 max-w-2xl text-sm leading-6 text-background/70 dark:text-foreground/70">
+                {allProjectsSelected
+                  ? "A focused view of unresolved Sentry signals across every configured project."
+                  : selectedConnection === undefined
+                    ? "Choose a connection to start reviewing your Sentry signals."
+                    : `${selectedConnection.label} · ${selectedConnection.orgSlug} / ${selectedProjectSlug ?? "no project selected"}`}
+              </p>
+              <div className="mt-5 max-w-xl">
+                <div className="flex items-center justify-between gap-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-background/50 dark:text-foreground/50">
+                  <span>Signal mix</span>
+                  <span>{visibleIssues.length} loaded</span>
+                </div>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {(["error", "warning", "info"] as const).map((severity) => {
+                    const SeverityIcon = severityIcons[severity];
+                    return (
+                      <div key={severity} className={"rounded-lg border px-3 py-2.5 " + severitySignalClasses[severity]}>
+                        <div className="flex items-center gap-1.5 text-xs opacity-80">
+                          <SeverityIcon aria-hidden="true" className="size-3.5" />
+                          {severityLabels[severity]}
+                        </div>
+                        <p className="mt-0.5 text-lg font-semibold tabular-nums">{visibleSeverityCounts[severity]}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {allProjectsSelected
-                ? "Every configured connection and project"
-                : selectedConnection === undefined
-                  ? "Choose a connection to get started."
-                  : selectedConnection.label + " · " + selectedConnection.orgSlug + " / " + (selectedProjectSlug ?? "no project")}
-            </p>
+            <div className="flex flex-col justify-between gap-5 border-t border-background/10 pt-5 dark:border-foreground/10 lg:border-l lg:border-t-0 lg:pl-6 lg:pt-0">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-background/50 dark:text-foreground/50">Current view</p>
+                <p className="mt-2 text-sm font-medium">{allProjectsSelected ? "All configured projects" : selectedProjectSlug ?? "Choose a project"}</p>
+                <p className="mt-1 text-xs leading-5 text-background/60 dark:text-foreground/60">
+                  {issues.fetchedAt === null ? "Waiting for a local snapshot" : `${issues.fromCache ? "Local snapshot" : "Synced"} · ${formatDate(issues.fetchedAt)}`}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <ActionButton
+                  type="button"
+                  icon={Plus}
+                  variant="hero"
+                  onClick={() => setEditing("new")}
+                  className="!border-background/40 !bg-background !text-foreground hover:!bg-background dark:!border-foreground dark:!bg-foreground dark:!text-background dark:hover:!bg-foreground"
+                >
+                  Add connection
+                </ActionButton>
+                <ActionButton
+                  type="button"
+                  icon={Settings2}
+                  variant="hero"
+                  onClick={() => selectedConnection === undefined ? undefined : setEditing(selectedConnection.id)}
+                  disabled={selectedConnection === undefined}
+                >
+                  Settings
+                </ActionButton>
+              </div>
+            </div>
           </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => setEditing("new")}
-              className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted"
-            >
-              Add connection
-            </button>
-            <button
-              type="button"
-              onClick={() => selectedConnection === undefined ? undefined : setEditing(selectedConnection.id)}
-              disabled={selectedConnection === undefined}
-              className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Edit connection
-            </button>
-          </div>
-        </div>
+        </section>
 
-        <div className="grid gap-2 rounded-xl border border-border bg-muted/30 p-2 sm:grid-cols-2">
+        <div className={`${panelClass} grid gap-3 p-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]`}>
             <label className="text-xs font-medium text-muted-foreground" htmlFor="sentry-active-connection">
               Connection
               <select
@@ -1727,9 +2539,9 @@ function IssuesPage({
                   setProjectSlug(next?.projectSlugs[0] ?? "");
                   setEditing(null);
                 }}
-                className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className={`${compactControlClass} mt-1.5`}
               >
-                <option value={ALL_PROJECTS_VALUE}>All projects</option>
+                <option value={ALL_PROJECTS_VALUE}>All configured projects</option>
                 {connections.map((connection) => (
                   <option key={connection.id} value={connection.id}>
                     {connection.label} — {connection.orgSlug} ({healthLabel(connection).toLowerCase()})
@@ -1745,7 +2557,7 @@ function IssuesPage({
                 value={allProjectsSelected ? "" : selectedProjectSlug ?? ""}
                 onChange={(event) => setProjectSlug(event.target.value)}
                 disabled={allProjectsSelected || selectedConnection?.projectSlugs.length === 0}
-                className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 font-mono text-sm text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                className={`${compactControlClass} mt-1.5 font-mono disabled:opacity-60`}
               >
                 <option value="">{allProjectsSelected ? "All configured projects" : "Choose a project"}</option>
                 {selectedConnection?.projectSlugs.map((project) => (
@@ -1753,109 +2565,156 @@ function IssuesPage({
                 ))}
               </select>
             </label>
-
+            <div className="hidden items-end md:flex">
+              <span className="rounded-lg bg-muted px-3 py-2 text-xs font-medium text-muted-foreground">
+                {allProjectsSelected ? "Cross-project view" : selectedConnection?.projectSlugs.length === 1 ? "Single project" : `${selectedConnection?.projectSlugs.length ?? 0} projects configured`}
+              </span>
+            </div>
         </div>
 
         {allProjectsSelected ? (
-          <section aria-label="All projects sync status" className="rounded-xl border border-border bg-card p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">All projects inbox</h2>
-              <span className="text-xs text-muted-foreground">
-                {connections.length} connection{connections.length === 1 ? "" : "s"} · {issues.issues?.length ?? 0} cached issues
-              </span>
-            </div>
-            <p className="mt-2 text-xs leading-5 text-muted-foreground">
-              {issues.complete
+          <section aria-label="All projects sync status" className={`${panelClass} p-4`}>
+            <SectionHeading
+              icon={Search}
+              title="All projects inbox"
+              description={issues.complete
                 ? "Every configured target has a complete cached snapshot."
                 : issues.hasMore
                   ? "Some targets have more issues available. Load more to extend the local snapshots."
                   : "Some targets are incomplete or unavailable. Refresh and resolve the connection attention state."}
-            </p>
+              action={(
+                <span className="text-xs text-muted-foreground">
+                {connections.length} connection{connections.length === 1 ? "" : "s"} · {issues.issues?.length ?? 0} cached issues
+                </span>
+              )}
+            />
           </section>
         ) : null}
         {selectedConnection === undefined ? null : (
-          <section aria-label="Sentry connection health" className="rounded-xl border border-border bg-card p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">Connection health</h2>
-              <span className={"rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide " + healthClass(selectedConnection)}>
-                {healthLabel(selectedConnection)}
-              </span>
+          <section
+            aria-label="Sentry connection health"
+            className={`${panelClass} overflow-hidden ${selectedConnection.configured && selectedConnection.health.status === "healthy" ? "border-accent/30" : "border-border/80"}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-muted/30 px-4 py-3.5">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className={"flex size-9 shrink-0 items-center justify-center rounded-xl " + (selectedConnection.configured && selectedConnection.health.status === "healthy" ? "bg-accent/15 text-accent-foreground" : "bg-primary/10 text-primary")}>
+                  {selectedConnection.configured && selectedConnection.health.status === "healthy" ? <ShieldCheck aria-hidden="true" className="size-4" /> : <TriangleAlert aria-hidden="true" className="size-4" />}
+                </span>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-semibold text-foreground">Connection health</h2>
+                    <span className={"rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide " + healthClass(selectedConnection)}>
+                      {healthLabel(selectedConnection)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">Credentials stay on the server; this inbox reads the latest local snapshot.</p>
+                </div>
+              </div>
+              {selectedConnection.configured && selectedConnection.health.status === "healthy" ? null : (
+                <ActionButton type="button" icon={Settings2} onClick={() => setEditing(selectedConnection.id)} className="px-2.5 py-1.5 text-xs">
+                  Review connection
+                </ActionButton>
+              )}
             </div>
-            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-              <span>Last successful sync: {healthTime(selectedConnection.health.lastSuccessfulSync)}</span>
-              <span>Last tested: {healthTime(selectedConnection.health.lastTestedAt)}</span>
+            <div className="flex flex-wrap gap-x-5 gap-y-1 border-t border-border/70 px-4 py-3 text-xs text-muted-foreground">
+              <span><span className="font-medium text-foreground">Last sync</span> · {healthTime(selectedConnection.health.lastSuccessfulSync)}</span>
+              <span><span className="font-medium text-foreground">Last tested</span> · {healthTime(selectedConnection.health.lastTestedAt)}</span>
               {selectedConnection.health.failedProjects.length === 0 ? null : (
-                <span>Failed projects: <span className="font-mono">{selectedConnection.health.failedProjects.join(", ")}</span></span>
+                <span>Failed projects · <span className="font-mono">{selectedConnection.health.failedProjects.join(", ")}</span></span>
               )}
               {selectedConnection.health.lastFailure === null ? null : (
-                <span title={selectedConnection.health.lastFailure.message}>
-                  Last failure: {healthTime(selectedConnection.health.lastFailure.at)} · {selectedConnection.health.lastFailure.message}
-                </span>
+                <span className="max-w-full truncate" title={selectedConnection.health.lastFailure.message}>Last failure · {selectedConnection.health.lastFailure.message}</span>
               )}
             </div>
           </section>
         )}
 
         {!allProjectsSelected && selectedConnection?.configured !== true ? null : (
-          <section aria-label="Filter Sentry issues" className="rounded-xl border border-border bg-card p-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold text-foreground">Find issues</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
+          <section aria-label="Filter Sentry issues" className={`${panelClass} overflow-hidden`}>
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/70 bg-muted/20 px-4 py-4">
+              <div className="flex items-start gap-3">
+                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-foreground text-background">
+                  <Search aria-hidden="true" className="size-4" />
+                </span>
+                <div>
+                  <h2 className="text-sm font-semibold text-foreground">Find issues</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">
                   {allProjectsSelected
                     ? "Search cached issues from every configured connection and project."
                     : "Search the saved snapshot, then narrow it by status or environment."}
-                </p>
+                  </p>
+                </div>
               </div>
               {hasListFilters ? (
-                <button
+                <ActionButton
                   type="button"
+                  icon={X}
                   onClick={() => {
                     setSearch("");
-                    setStatusFilter("all");
+                    setStatusFilter(defaultIssueStatusFilter);
                     setEnvironmentFilter("all");
                   }}
-                  className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                  className="px-2.5 py-1.5 text-xs"
                 >
                   Clear filters
-                </button>
+                </ActionButton>
               ) : null}
             </div>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="block sm:col-span-2">
+            <div className="grid gap-4 p-4 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="block sm:col-span-2 lg:col-span-2">
                 <label className="block text-sm font-medium text-foreground" htmlFor="sentry-issue-search">
                   Search
                 </label>
-                <input
-                  id="sentry-issue-search"
-                  type="search"
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Title, ID, culprit, tag…"
-                  className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
-                />
+                <div className="relative mt-1.5">
+                  <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    ref={searchInputRef}
+                    id="sentry-issue-search"
+                    type="search"
+                    value={search}
+                    onChange={(event) => setSearch(event.target.value)}
+                    placeholder="Title, ID, culprit, tag…"
+                    aria-keyshortcuts="/"
+                    className={`${compactControlClass} pl-9 pr-10`}
+                  />
+                  {search === "" ? <kbd className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">/</kbd> : (
+                    <button
+                      type="button"
+                      aria-label="Clear search"
+                      onClick={() => {
+                        setSearch("");
+                        searchInputRef.current?.focus();
+                      }}
+                      className="absolute right-2 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <X aria-hidden="true" className="size-4" />
+                    </button>
+                  )}
+                </div>
               </div>
-              <label className="block text-sm font-medium text-foreground" htmlFor="sentry-issue-status-filter">
-                Status
-                <select
-                  id="sentry-issue-status-filter"
-                  value={statusFilter}
-                  onChange={(event) => setStatusFilter(event.target.value as IssueStatusFilter)}
-                  className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
-                >
-                  <option value="all">All statuses</option>
-                  <option value="unresolved">Unresolved</option>
-                  <option value="resolved">Resolved</option>
-                  <option value="ignored">Ignored</option>
-                </select>
-              </label>
+              <div className="block sm:col-span-2 lg:col-span-2">
+                <p className="text-sm font-medium text-foreground">Status</p>
+                <div className="mt-1.5 grid grid-cols-4 gap-1 rounded-lg bg-muted p-1" role="group" aria-label="Issue status filter">
+                  {(["all", "unresolved", "resolved", "ignored"] as const).map((status) => (
+                    <button
+                      key={status}
+                      type="button"
+                      aria-pressed={statusFilter === status}
+                      onClick={() => setStatusFilter(status)}
+                      className={"min-w-0 rounded-md px-2 py-2 text-xs font-medium capitalize transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring " + (statusFilter === status ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}
+                    >
+                      {status.charAt(0).toUpperCase() + status.slice(1)}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <label className="block text-sm font-medium text-foreground" htmlFor="sentry-issue-environment-filter">
                 Environment
                 <select
                   id="sentry-issue-environment-filter"
                   value={environmentFilter}
                   onChange={(event) => setEnvironmentFilter(event.target.value)}
-                  className="mt-1.5 block w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                  className={`${compactControlClass} mt-1.5`}
                 >
                   <option value="all">All environments</option>
                   {environmentOptions.map((environment) => (
@@ -1865,7 +2724,7 @@ function IssuesPage({
               </label>
             </div>
             {issues.issues === null ? null : (
-              <p className="mt-3 text-xs text-muted-foreground">
+              <p className="border-t border-border/70 px-4 py-2.5 text-xs text-muted-foreground">
                 {hasListFilters
                   ? `${visibleIssues.length} of ${issues.issues.length} loaded issues shown`
                   : `${visibleIssues.length} of ${issues.issues.length} loaded issues`}
@@ -1901,68 +2760,6 @@ function IssuesPage({
           )
         ) : (
           <>
-            {issues.issues === null ? null : (
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                <div className="rounded-lg border border-border bg-card px-3 py-3">
-                  <p className="text-xs text-muted-foreground">Issues shown</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{visibleIssues.length}</p>
-                </div>
-                <div className="rounded-lg border border-border bg-card px-3 py-3">
-                  <p className="text-xs text-muted-foreground">Active</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{activeIssueCount}</p>
-                </div>
-                <div className="col-span-2 rounded-lg border border-border bg-card px-3 py-3 sm:col-span-1">
-                  <p className="text-xs text-muted-foreground">Events shown</p>
-                  <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{numberFormatter.format(visibleEventCount)}</p>
-                </div>
-              </div>
-            )}
-
-            <div className="flex items-start justify-between gap-4">
-              <div className="min-w-0">
-                {issues.fetchedAt === null ? null : (
-                  <p className="text-xs text-muted-foreground">
-                    {issues.fromCache ? "Local snapshot" : "Synced"} · {formatDate(issues.fetchedAt)}
-                    {!issues.complete ? (
-                      <span className="ml-2">
-                        {issues.hasMore ? "More issues available" : "Snapshot incomplete"}
-                      </span>
-                    ) : null}
-                  </p>
-                )}
-              </div>
-              <div className="flex shrink-0 flex-wrap justify-end gap-2">
-                {canLoadMore ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (canShowMoreCached) {
-                        setDisplayLimit((current) => current + Number.parseInt(selectedConnection?.filters.limit ?? defaultFilters.limit, 10));
-                        return;
-                      }
-                      void issues.loadMore().then((loaded) => {
-                        if (loaded) {
-                          setDisplayLimit((current) => current + Number.parseInt(selectedConnection?.filters.limit ?? defaultFilters.limit, 10));
-                        }
-                      });
-                    }}
-                    disabled={issues.loading}
-                    className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
-                  >
-                    {issues.loading ? "Loading…" : canShowMoreCached ? "Show more" : "Load more"}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => void issues.refresh(true)}
-                  disabled={issues.loading}
-                  className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
-                >
-                  {issues.loading ? "Refreshing…" : "Refresh"}
-                </button>
-              </div>
-            </div>
-
             {issues.error === null ? null : (
               <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
                 {issues.error}
@@ -1979,12 +2776,43 @@ function IssuesPage({
               </div>
             ) : null}
 
+            {triageCounts === null ? null : <TriageQueueCounters counts={triageCounts} total={filteredIssues?.length ?? 0} />}
+
+            <div className="flex flex-wrap items-end justify-between gap-3 px-1 pt-2">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">Issue queue</p>
+                <h2 className="mt-1 text-lg font-semibold tracking-tight text-foreground">
+                  {visibleIssues.length === 0 ? "Nothing matches this view" : `${visibleIssues.length} issue${visibleIssues.length === 1 ? "" : "s"} to review`}
+                </h2>
+              </div>
+              <p className="text-xs text-muted-foreground">Select a row to open its triage workspace.</p>
+            </div>
+
             {issues.issues === null ? (
-              <Message>{issues.loading ? "Loading Sentry issues…" : "No issue data yet."}</Message>
+              <EmptyState
+                icon={RefreshCw}
+                title={issues.loading ? "Loading Sentry issues" : "No issue data yet"}
+                description={issues.loading ? "Fetching the latest local snapshot for this scope." : "Refresh this scope to fetch a local Sentry snapshot."}
+                action={issues.loading ? undefined : <ActionButton type="button" icon={RefreshCw} onClick={() => void issues.refresh(true)}>Refresh issues</ActionButton>}
+              />
             ) : issues.issues.length === 0 ? (
-              <Message>No issues matched the configured query.</Message>
+              <EmptyState
+                icon={Check}
+                title="No issues in this snapshot"
+                description="Sentry returned no issues for the saved query, time range, and selected project."
+                action={allProjectsSelected || selectedConnection === undefined ? undefined : (
+                  <ActionButton type="button" icon={Settings2} onClick={() => setEditing(selectedConnection.id)}>
+                    Review connection
+                  </ActionButton>
+                )}
+              />
             ) : visibleIssues.length === 0 ? (
-              <Message>No issues match these filters.</Message>
+              <EmptyState
+                icon={Search}
+                title="No issues match these filters"
+                description="Try a broader search, status, or environment filter."
+                action={<ActionButton type="button" icon={X} onClick={() => { setSearch(""); setStatusFilter(defaultIssueStatusFilter); setEnvironmentFilter("all"); }}>Clear filters</ActionButton>}
+              />
             ) : (
               <div className="space-y-3">
                 {visibleIssues.map((issue) => {
@@ -2003,6 +2831,60 @@ function IssuesPage({
                 })}
               </div>
             )}
+
+            {issues.issues === null ? null : (
+              <div className="grid gap-3 sm:grid-cols-3">
+                <MetricCard label="Issues in view" value={visibleIssues.length} detail={`${issues.issues.length} loaded`} icon={Search} />
+                <MetricCard label="Active now" value={activeIssueCount} detail="Unresolved or open" icon={CircleX} />
+                <MetricCard label="Events represented" value={numberFormatter.format(visibleEventCount)} detail="Across visible issues" icon={Sparkles} />
+              </div>
+            )}
+
+            <div className={`${panelClass} flex flex-wrap items-center justify-between gap-4 border-dashed bg-background/70 p-4`}>
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+                  <RefreshCw aria-hidden="true" className="size-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground">Local snapshot</p>
+                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                    {issues.fetchedAt === null
+                      ? "No snapshot loaded yet"
+                      : `${issues.fromCache ? "Saved locally" : "Synced just now"} · ${formatDate(issues.fetchedAt)}${!issues.complete ? issues.hasMore ? " · More available" : " · Incomplete" : ""}`}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 flex-wrap justify-end gap-2">
+                {canLoadMore ? (
+                  <ActionButton
+                    type="button"
+                    icon={ChevronRight}
+                    onClick={() => {
+                      if (canShowMoreCached) {
+                        setDisplayLimit((current) => current + Number.parseInt(selectedConnection?.filters.limit ?? defaultFilters.limit, 10));
+                        return;
+                      }
+                      void issues.loadMore().then((loaded) => {
+                        if (loaded) {
+                          setDisplayLimit((current) => current + Number.parseInt(selectedConnection?.filters.limit ?? defaultFilters.limit, 10));
+                        }
+                      });
+                    }}
+                    disabled={issues.loading}
+                  >
+                    {issues.loading ? "Loading…" : canShowMoreCached ? "Show more" : "Load more"}
+                  </ActionButton>
+                ) : null}
+                <ActionButton
+                  type="button"
+                  icon={RefreshCw}
+                  onClick={() => void issues.refresh(true)}
+                  disabled={issues.loading}
+                >
+                  {issues.loading ? "Refreshing…" : "Refresh"}
+                </ActionButton>
+              </div>
+            </div>
           </>
         )}
       </div>
@@ -2027,7 +2909,9 @@ function IssueDetailPage({
   const [triageLoading, setTriageLoading] = useState(false);
   const [triageError, setTriageError] = useState<string | null>(null);
   const detailData = useIssueDetail(connection.id, projectSlug, issueId);
-  const linkedProjectId = connection.projectLinks.find((link) => link.projectSlug === projectSlug)?.localProjectId ?? null;
+  const manualLink = connection.projectLinks.find((link) => link.projectSlug === projectSlug) ?? null;
+  const automaticLink = automaticLocalProjectLink(projectSlug, localProjects);
+  const linkedProjectId = manualLink?.localProjectId ?? automaticLink?.localProjectId ?? null;
   const linkedProject = localProjects.find((project) => project.id === linkedProjectId) ?? null;
   const issue = detailData.issue;
   const detailedIssue = detailData.issue;
@@ -2069,14 +2953,14 @@ function IssueDetailPage({
     return (
       <div className="h-full min-h-0 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 p-4 md:p-5">
-          <button
+          <ActionButton
             type="button"
+            icon={ArrowLeft}
             onClick={onBack}
             aria-label="Back to Sentry issues"
-            className="self-start rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted"
           >
             Back to issues
-          </button>
+          </ActionButton>
           {detailData.error === null ? null : (
             <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
               {detailData.error}
@@ -2093,13 +2977,15 @@ function IssueDetailPage({
   }
 
   const tone = issueStatusTone(issue.status);
+  const issueSeverity = badgeSeverityForIssue(issue);
+  const SeverityIcon = severityIcons[issueSeverity];
   const selectedEvent = selectedEventData.event ?? selectedEventSummary;
   const triage = async (newRun = false) => {
     if (linkedProjectId === null) return;
     if (newRun || triageThreads.threads.length === 0) {
       const prompt = newRun
-        ? "Start a new AI triage thread for this issue? Existing linked threads will be kept. BB will ask for approval before any file changes."
-        : "Start an AI triage thread for this issue? It will inspect the linked local project and BB will ask for approval before any file changes.";
+        ? "Start a new AI triage thread for this issue? Existing linked threads will be kept. The host's existing permission settings will be used."
+        : "Start an AI triage thread for this issue? It will inspect the linked local project using the host's existing permission settings.";
       if (!window.confirm(prompt)) return;
     }
     setTriageLoading(true);
@@ -2123,70 +3009,133 @@ function IssueDetailPage({
 
   return (
     <div className="h-full min-h-0 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 p-4 md:p-5">
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <button
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 bg-muted/20 p-4 md:p-6">
+        <div className="sticky top-0 z-10 -mx-1 rounded-2xl border border-border/80 bg-background/90 p-2 shadow-sm backdrop-blur md:-mx-2">
+          <div className="flex flex-wrap items-center gap-2">
+          <ActionButton
             type="button"
+            icon={ArrowLeft}
             onClick={onBack}
             aria-label="Back to Sentry issues"
-            className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted"
           >
             Back to issues
-          </button>
-          <span className="min-w-0 flex-1 truncate" title={connection.label + " · " + projectSlug}>
-            {connection.label} · <span className="font-mono">{projectSlug}</span>
-          </span>
+          </ActionButton>
+          <div className="min-w-0 flex-1 border-l border-border/70 pl-3" title={connection.label + " · " + projectSlug}>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Issue workspace</p>
+            <p className="truncate text-xs text-foreground"><span className="font-medium">{connection.label}</span> · <span className="font-mono">{projectSlug}</span></p>
+          </div>
           {linkedProjectId === null ? (
             <span
-              className="rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground"
+              className="hidden items-center gap-1.5 rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground sm:inline-flex"
               title="Edit the Sentry connection to link this project to a local BB checkout"
             >
+              <Link2 aria-hidden="true" className="size-3.5" />
               Link a local project to enable triage
             </span>
           ) : (
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
+              {manualLink === null && automaticLink !== null ? (
+                <span
+                  className="hidden items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground lg:inline-flex"
+                  title={`Detected from the local BB project's git origin ${automaticLink.repository}`}
+                >
+                  <GitBranch aria-hidden="true" className="size-3.5" />
+                  Auto-linked via <span className="font-mono">{automaticLink.repository}</span>
+                </span>
+              ) : null}
+                <ActionButton
+                  type="button"
+                  icon={Sparkles}
+                  variant="primary"
                 onClick={() => void triage()}
                 disabled={triageLoading}
                 title={linkedProject === null ? "Start triage in the linked local BB project" : "Open the linked triage thread in " + linkedProject.name}
-                className="rounded-md bg-foreground px-3 py-2 text-sm font-medium text-background hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
               >
                 {triageLoading ? "Opening…" : triageThreads.threads.length > 0 ? "Open triage" : "Start triage"}
-              </button>
+              </ActionButton>
               {triageThreads.threads.length === 0 ? null : (
-                <button
+                <ActionButton
                   type="button"
+                  icon={Plus}
                   onClick={() => void triage(true)}
                   disabled={triageLoading}
-                  className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
                 >
                   New triage run
-                </button>
+                </ActionButton>
               )}
             </div>
           )}
           {issue.permalink === null ? null : (
             <UrlLink
-              className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted"
+              className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               href={issue.permalink}
               target="_blank"
               rel="noreferrer"
             >
+              <ExternalLink aria-hidden="true" className="size-4" />
               Open in Sentry
             </UrlLink>
           )}
-          <button
-            type="button"
+              <ActionButton
+                type="button"
+                icon={RefreshCw}
             onClick={() => {
               void detailData.refresh(true);
             }}
             disabled={detailData.loading}
-            className="rounded-md border border-border px-3 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-60"
           >
             {detailData.loading ? "Refreshing…" : "Refresh"}
-          </button>
+          </ActionButton>
+          </div>
         </div>
+
+        <section className={`relative overflow-hidden rounded-2xl border border-foreground/10 bg-foreground text-background shadow-md dark:border-foreground/15 dark:bg-[#171a21] dark:text-foreground`}>
+          <span className="pointer-events-none absolute -right-12 -top-20 size-64 rounded-full border-[24px] border-destructive/15" aria-hidden="true" />
+          <div className="relative p-5 md:p-7">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide">
+              <span className={"inline-flex items-center gap-1.5 rounded-md px-2 py-1 " + severityHeroBadgeClasses[issueSeverity]}>
+                <SeverityIcon aria-hidden="true" className="size-3.5" />
+                {severityLabels[issueSeverity]}
+              </span>
+              <span className={"inline-flex items-center gap-1.5 text-background/70 dark:text-foreground/70 " + tone.text}>
+                <span className={"size-2 rounded-full " + tone.dot} aria-hidden="true" />
+                {issue.status}
+              </span>
+              <span className="font-mono text-background/50 dark:text-foreground/50">{issue.shortId}</span>
+            </div>
+            <h1 className="mt-5 max-w-4xl break-words text-2xl font-semibold tracking-tight md:text-3xl">{issue.title}</h1>
+            {issue.culprit === null ? null : (
+              <p className="mt-2 max-w-4xl break-words font-mono text-sm text-background/60 dark:text-foreground/60">{issue.culprit}</p>
+            )}
+            <dl className="mt-7 grid gap-5 border-t border-background/10 pt-5 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <dt className="text-[11px] font-medium uppercase tracking-wide text-background/50 dark:text-foreground/50">Events</dt>
+                <dd className="mt-1 text-base font-semibold tabular-nums">{numberFormatter.format(issue.count)}</dd>
+              </div>
+              {detailedIssue === null ? null : (
+                <div>
+                  <dt className="text-[11px] font-medium uppercase tracking-wide text-background/50 dark:text-foreground/50">Users affected</dt>
+                  <dd className="mt-1 text-base font-semibold tabular-nums">{numberFormatter.format(detailedIssue.userCount)}</dd>
+                </div>
+              )}
+              <div>
+                <dt className="text-[11px] font-medium uppercase tracking-wide text-background/50 dark:text-foreground/50">Last seen</dt>
+                <dd className="mt-1 text-sm">{formatDate(issue.lastSeen)}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] font-medium uppercase tracking-wide text-background/50 dark:text-foreground/50">First seen</dt>
+                <dd className="mt-1 text-sm">{formatDate(issue.firstSeen)}</dd>
+              </div>
+            </dl>
+          </div>
+          <div className="relative flex flex-wrap items-center justify-between gap-3 border-t border-background/10 bg-background/10 px-5 py-3 text-xs text-background/70 dark:border-foreground/10 dark:bg-foreground/10 dark:text-foreground/70 md:px-7">
+            <span>{fromCache ? "Local snapshot" : "Synced"} · {fetchedAt === null ? "Not recorded" : formatDate(fetchedAt)}</span>
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <Link2 aria-hidden="true" className="size-3.5" />
+              {linkedProjectId === null ? "Triage not ready · link a local project" : `Ready for triage · ${linkedProject?.name ?? "local project linked"}`}
+            </span>
+          </div>
+        </section>
 
         {detailData.warning === null ? null : (
           <div role="alert" className="rounded-xl border border-border bg-muted p-4 text-sm text-muted-foreground">
@@ -2196,16 +3145,6 @@ function IssueDetailPage({
         {detailData.error === null ? null : (
           <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
             Issue detail unavailable: {detailData.error}
-          </div>
-        )}
-        {detailData.error === null ? null : (
-          <div role="alert" className="rounded-xl border border-border bg-muted p-4 text-sm text-muted-foreground">
-            Additional Sentry details are unavailable: {detailData.error}
-          </div>
-        )}
-        {detailData.warning === null ? null : (
-          <div role="alert" className="rounded-xl border border-border bg-muted p-4 text-sm text-muted-foreground">
-            Some event details are unavailable: {detailData.warning}
           </div>
         )}
         {triageError === null ? null : (
@@ -2229,25 +3168,46 @@ function IssueDetailPage({
             Related triage threads are unavailable: {triageThreads.error}
           </div>
         )}
-        <section className="rounded-xl border border-border bg-card p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-foreground">Related BB triage threads</h2>
-            <span className="text-xs text-muted-foreground">
-              {triageThreads.loading ? "Loading…" : triageThreads.threads.length + " linked"}
+        <section className={`${panelClass} overflow-hidden`}>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 bg-primary/5 px-5 py-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <Sparkles aria-hidden="true" className="size-4" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-foreground">Related BB triage threads</h2>
+                <p className="mt-1 text-xs text-muted-foreground">Keep investigations attached to this Sentry issue.</p>
+              </div>
+            </div>
+            <span className={"rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide " + (linkedProjectId === null ? "bg-muted text-muted-foreground" : "bg-accent/15 text-accent-foreground")}>
+              {triageThreads.loading ? "Loading…" : triageThreads.threads.length > 0 ? triageThreads.threads.length + " linked" : linkedProjectId === null ? "Link required" : "Ready to start"}
             </span>
           </div>
+          <div className="p-5">
           {triageThreads.threads.length === 0 ? (
-            <p className="mt-3 text-sm text-muted-foreground">
-              No triage thread is linked yet. Start triage after confirming the local project link.
-            </p>
+            <div className="flex flex-wrap items-start gap-4 rounded-xl border border-dashed border-border bg-muted/20 p-4">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-background text-muted-foreground">
+                <Link2 aria-hidden="true" className="size-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-foreground">
+                  {linkedProjectId === null ? "Link a local project before triage" : "Ready for your first triage run"}
+                </p>
+                <p className="mt-1 text-sm leading-6 text-muted-foreground">
+                  {linkedProjectId === null
+                    ? "Edit this Sentry connection and choose the matching BB checkout. This keeps investigation context anchored to the right codebase."
+                    : "Start triage to open a BB thread with this issue and its bounded debugging context."}
+                </p>
+              </div>
+            </div>
           ) : (
-            <ul className="mt-3 divide-y divide-border/70 rounded-lg border border-border/70">
+            <ul className="divide-y divide-border/70 rounded-xl border border-border/70">
               {triageThreads.threads.map((thread) => (
                 <li key={thread.threadId}>
                   <button
                     type="button"
                     onClick={() => navigate.toThread(thread.threadId)}
-                    className="flex w-full items-start justify-between gap-3 px-3 py-3 text-left hover:bg-muted/50"
+                    className="flex w-full items-start justify-between gap-3 px-3 py-3 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   >
                     <span className="min-w-0">
                       <span className="block truncate text-sm font-medium text-foreground">
@@ -2258,60 +3218,15 @@ function IssueDetailPage({
                       </span>
                     </span>
                     <span className="shrink-0 text-right text-xs text-muted-foreground">
-                      <span className="block">{thread.status ?? "linked"}</span>
+                      <TriageThreadStatus status={thread.status} />
                       <time className="mt-1 block">{formatDate(thread.createdAt)}</time>
                     </span>
+                    <ChevronRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                   </button>
                 </li>
               ))}
             </ul>
           )}
-        </section>
-
-        <section className={"overflow-hidden rounded-xl border border-border border-l-4 bg-card shadow-sm " + tone.border}>
-          <div className="border-b border-border/70 bg-muted/20 px-5 py-4">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-              <span className={"inline-flex items-center gap-2 font-semibold uppercase tracking-wide " + tone.text}>
-                <span className={"size-2.5 rounded-full " + tone.dot} aria-hidden="true" />
-                {issue.status}
-              </span>
-              <span className="font-mono text-muted-foreground">{issue.shortId}</span>
-            </div>
-          </div>
-          <div className="p-5">
-            <h1 className="max-w-3xl break-words text-2xl font-semibold tracking-tight text-foreground">
-              {issue.title}
-            </h1>
-            {issue.culprit === null ? null : (
-              <p className="mt-2 max-w-3xl break-words font-mono text-sm text-muted-foreground">{issue.culprit}</p>
-            )}
-            <dl className="mt-6 grid gap-x-4 gap-y-5 border-t border-border/70 pt-5 text-sm sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Events</dt>
-                <dd className="mt-1 text-foreground">
-                  {numberFormatter.format(issue.count)} event{issue.count === 1 ? "" : "s"}
-                </dd>
-              </div>
-              {detailedIssue === null ? null : (
-                <div>
-                  <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Users affected</dt>
-                  <dd className="mt-1 text-foreground">{numberFormatter.format(detailedIssue.userCount)}</dd>
-                </div>
-              )}
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Last seen</dt>
-                <dd className="mt-1 text-foreground">{formatDate(issue.lastSeen)}</dd>
-              </div>
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">First seen</dt>
-                <dd className="mt-1 text-foreground">{formatDate(issue.firstSeen)}</dd>
-              </div>
-            </dl>
-            {fetchedAt === null ? null : (
-              <p className="mt-6 text-xs text-muted-foreground">
-                {fromCache ? "Local snapshot" : "Synced"} · {formatDate(fetchedAt)}
-              </p>
-            )}
           </div>
         </section>
 
@@ -2323,8 +3238,12 @@ function IssueDetailPage({
 
         {detailedIssue === null ? null : (
           <>
-            <section className="rounded-xl border border-border bg-card p-5">
-              <h2 className="text-sm font-semibold text-foreground">Issue details</h2>
+            <section className={`${panelClass} p-5`}>
+              <SectionHeading
+                icon={Info}
+                title="Issue details"
+                description="The current Sentry classification and ownership context."
+              />
               <dl className="mt-4 grid gap-x-4 gap-y-5 sm:grid-cols-2 lg:grid-cols-4">
                 <DetailField label="Level" value={detailedIssue.level} />
                 <DetailField label="Priority" value={detailedIssue.priority} />
@@ -2341,12 +3260,13 @@ function IssueDetailPage({
             </section>
 
             <div className="grid gap-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(18rem,0.8fr)]">
-              <section className="rounded-xl border border-border bg-card p-5">
+              <section className={`${panelClass} p-5`}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-sm font-semibold text-foreground">Event debugging context</h2>
-                    <p className="mt-1 text-xs text-muted-foreground">Latest event summary with bounded diagnostic context</p>
-                  </div>
+                  <SectionHeading
+                    icon={Search}
+                    title="Event debugging context"
+                    description="Latest event summary with bounded diagnostic context."
+                  />
                   {selectedEvent === null ? null : (
                     <span className="max-w-full truncate font-mono text-xs text-muted-foreground" title={selectedEvent.id}>
                       {selectedEvent.id}
@@ -2424,8 +3344,12 @@ function IssueDetailPage({
                 )}
               </section>
 
-              <section className="rounded-xl border border-border bg-card p-5">
-                <h2 className="text-sm font-semibold text-foreground">Releases</h2>
+              <section className={`${panelClass} p-5`}>
+                <SectionHeading
+                  icon={GitBranch}
+                  title="Releases"
+                  description="Versions associated with this issue."
+                />
                 <dl className="mt-4 space-y-5">
                   <div>
                     <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">First release</dt>
@@ -2450,8 +3374,8 @@ function IssueDetailPage({
             </div>
 
             {detailedIssue.activity.length === 0 ? null : (
-              <section className="rounded-xl border border-border bg-card p-5">
-                <h2 className="text-sm font-semibold text-foreground">Activity</h2>
+              <section className={`${panelClass} p-5`}>
+                <SectionHeading icon={RefreshCw} title="Activity" description="Recent changes recorded by Sentry." />
                 <ol className="mt-3 divide-y divide-border/70">
                   {detailedIssue.activity.map((activity) => (
                     <li key={activity.id} className="flex items-center gap-3 py-3 first:pt-0 last:pb-0">
@@ -2471,8 +3395,8 @@ function IssueDetailPage({
         )}
 
         <div className="grid gap-4 md:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
-          <section className="rounded-xl border border-border bg-card p-5">
-            <h2 className="text-sm font-semibold text-foreground">Environments</h2>
+          <section className={`${panelClass} p-5`}>
+            <SectionHeading icon={Search} title="Environments" description="Where this issue has been observed." />
             {issue.environments.length === 0 ? (
               <p className="mt-3 text-sm text-muted-foreground">No environment recorded.</p>
             ) : (
@@ -2487,8 +3411,8 @@ function IssueDetailPage({
             )}
           </section>
 
-          <section className="rounded-xl border border-border bg-card p-5">
-            <h2 className="text-sm font-semibold text-foreground">Tags</h2>
+          <section className={`${panelClass} p-5`}>
+            <SectionHeading icon={Link2} title="Tags" description="Useful dimensions from the issue snapshot." />
             {issue.topTags.length === 0 ? (
               <p className="mt-3 text-sm text-muted-foreground">No tags recorded.</p>
             ) : (
@@ -2506,6 +3430,40 @@ function IssueDetailPage({
 
       </div>
     </div>
+  );
+}
+
+function SentryIssueEmbedPanel({ params }: PluginThreadPanelProps) {
+  const navigate = useBbNavigate();
+  const state = useConnections();
+  const target = parseSentryIssuePanelParams(params);
+
+  if (target === null) {
+    return (
+      <div className="p-4 text-sm text-muted-foreground">
+        This Sentry issue link is incomplete. Open it from a fresh issue card.
+      </div>
+    );
+  }
+  if (state.connections === null) {
+    return <div className="p-4 text-sm text-muted-foreground">Loading Sentry connections…</div>;
+  }
+  const connection = state.connections.find((item) => item.id === target.connectionId);
+  if (connection === undefined || !connection.projectSlugs.includes(target.projectSlug)) {
+    return (
+      <div className="m-4 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+        This Sentry connection or project is no longer configured.
+      </div>
+    );
+  }
+
+  return (
+    <IssueDetailPage
+      connection={connection}
+      projectSlug={target.projectSlug}
+      issueId={target.issueId}
+      onBack={() => navigate.toPluginPanel("issues", { subPath: "" })}
+    />
   );
 }
 
@@ -2561,5 +3519,15 @@ export default definePluginApp((app) => {
     path: "issues",
     component: PluginPage,
     experimental_sidebarAccessory: NewIssueBadge,
+  });
+  app.slots.threadPanelAction({
+    id: "issue",
+    title: "Sentry issue",
+    icon: "Bug",
+    component: SentryIssueEmbedPanel,
+  });
+  app.slots.messageDirective({
+    id: "sentry-issue",
+    component: SentryIssueDirectiveCard,
   });
 });

@@ -103,6 +103,13 @@ export type SentryIssue = {
   permalink: string | null;
 };
 
+export type SentryIssueTriageSummary = {
+  isRunning: boolean;
+  runCount: number;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+};
+
 export type SentryIssueTarget = {
   connectionId: string;
   connectionLabel: string;
@@ -111,6 +118,21 @@ export type SentryIssueTarget = {
 };
 
 export type SentryAggregatedIssue = SentryIssue & SentryIssueTarget;
+export type SentryIssueWithTriage = SentryIssue & {
+  triage: SentryIssueTriageSummary;
+};
+export type SentryIssueCard = {
+  issue: SentryIssueWithTriage;
+  connectionLabel: string;
+  orgSlug: string;
+  projectSlug: string;
+  fetchedAt: string;
+  fromCache: boolean;
+  warning: string | null;
+};
+export type SentryAggregatedIssueWithTriage = SentryAggregatedIssue & {
+  triage: SentryIssueTriageSummary;
+};
 
 export type SentryIssueSnapshotForAggregation = SentryIssueTarget & {
   issues: readonly SentryIssue[];
