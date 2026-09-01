@@ -2602,12 +2602,11 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
 
-      try {
-        await refreshForBadge(current);
-      } catch {
-        // Return whatever was persisted; the red badge signals the failed or incomplete sync.
-      }
       const result = cachedBadge(current);
+      void refreshForBadge(current).catch((cause: unknown) => {
+        if (isAbortedOperation(cause)) return;
+        bb.log.warn("Sentry badge refresh failed: " + sentryErrorMessage(cause));
+      });
       return {
         count: result.count,
         severityCounts: result.severityCounts,

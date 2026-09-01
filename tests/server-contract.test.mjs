@@ -36,6 +36,24 @@ function issue(id, projectSlug = "web") {
   };
 }
 
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail("timed out waiting for test state");
+}
+
 async function loadHost({
   connections = [],
   tokens = {},
@@ -65,6 +83,46 @@ async function loadHost({
     throw error;
   }
 }
+
+test("returns the cached issue badge without waiting for remote refresh", async () => {
+  const pending = deferred();
+  let started = false;
+  const loaded = await loadHost({
+    connections: [connection()],
+    tokens: { work: "test-token" },
+    fetchResponse: async () => {
+      started = true;
+      return pending.promise;
+    },
+  });
+  try {
+    const badgePromise = loaded.host.harness.behavior.callRpc("getIssueBadge", null);
+    await waitFor(() => started);
+
+    const result = await Promise.race([
+      badgePromise.then((value) => ({ completed: true, value })),
+      new Promise((resolve) => setTimeout(() => resolve({ completed: false }), 25)),
+    ]);
+    assert.equal(result.completed, true);
+    assert.deepEqual(result.value, {
+      count: 0,
+      severityCounts: { error: 0, warning: 0, info: 0 },
+      newIssueCount: 0,
+      error: true,
+    });
+
+    pending.resolve(response([issue("existing")]));
+    await loaded.host.harness.behavior.callRpc("refreshIssues", {
+      connectionId: "work",
+      projectSlug: "web",
+    });
+    const refreshed = await loaded.host.harness.behavior.callRpc("getIssueBadge", null);
+    assert.equal(refreshed.count, 1);
+  } finally {
+    pending.resolve(response([]));
+    await loaded.cleanup();
+  }
+});
 
 test("registers secret settings and restores externally edited credentials", async () => {
   const token = "secret-token";
@@ -114,7 +172,7 @@ test("reports newly detected unresolved issues in the issue badge", async () => 
   });
   try {
     const first = await loaded.host.harness.behavior.callRpc("getIssueBadge", null);
-    assert.equal(first.count, 1);
+    assert.equal(first.count, 0);
     assert.equal(first.newIssueCount, 0);
 
     await loaded.host.harness.behavior.callRpc("refreshIssues", {
