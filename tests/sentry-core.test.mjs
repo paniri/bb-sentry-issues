@@ -14,6 +14,8 @@ import {
   buildIssuesUrl,
   buildOrganizationIssuesUrl,
   buildOrganizationProjectsUrl,
+  buildProjectDetailUrl,
+  canUpdateSentryIssueStatus,
   cachedBadgeState,
   countNewIssues,
   issueBadgeEntries,
@@ -36,6 +38,7 @@ import {
   sortIssuesByRecent,
   splitProjectSlugs,
   testSentryConnection,
+  updateSentryIssueStatus,
   validateSentryBaseUrl,
 } from "../src/sentry-core.ts";
 import {
@@ -318,6 +321,46 @@ test("builds the organization project discovery URL with bounded pagination", ()
   assert.equal(url.password, "");
 });
 
+test("reads issue status write permission from the project access list", async () => {
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    access: ["project:read", "event:write"],
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  try {
+    const url = buildProjectDetailUrl(
+      "https://sentry.example.test",
+      "acme/team",
+      "web/app",
+    );
+    assert.equal(url.pathname, "/api/0/projects/acme%2Fteam/web%2Fapp/");
+    assert.equal(await canUpdateSentryIssueStatus(
+      "https://sentry.example.test",
+      "acme/team",
+      "web/app",
+      "permission-token",
+    ), true);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("fails closed when issue status write permission is absent", async () => {
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    access: ["project:read", "event:read"],
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  try {
+    assert.equal(await canUpdateSentryIssueStatus(
+      "https://sentry.example.test",
+      "acme",
+      "web",
+      "read-token",
+    ), false);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test("follows project discovery cursors across pages", async () => {
   const previousFetch = globalThis.fetch;
   const requests = [];
@@ -469,6 +512,33 @@ test("reports an individual configured project failure after organization valida
     ]);
     assert.match(result.projects[1].error, /403/u);
     assert.equal(JSON.stringify(result).includes("project-check-token"), false);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("updates an issue status with the Sentry write endpoint", async () => {
+  const previousFetch = globalThis.fetch;
+  let request;
+  globalThis.fetch = async (input, init) => {
+    request = { url: new URL(input), init };
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await updateSentryIssueStatus(
+      "https://sentry.example.test",
+      "acme",
+      "issue/42",
+      "resolvedInNextRelease",
+      "write-token",
+    );
+    assert.equal(request.url.pathname, "/api/0/organizations/acme/issues/issue%2F42/");
+    assert.equal(request.init.method, "PUT");
+    assert.equal(request.init.headers.Authorization, "Bearer write-token");
+    assert.deepEqual(JSON.parse(request.init.body), {
+      status: "resolvedInNextRelease",
+      statusDetails: { inNextRelease: true },
+    });
   } finally {
     globalThis.fetch = previousFetch;
   }

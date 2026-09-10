@@ -1,7 +1,7 @@
 # Sentry Issues for bb
 
-Read-only Sentry issue browser for bb. It adds a **Sentry Issues** sidebar
-panel and fetches issues from one or more configured Sentry connections.
+Sentry issue browser and status controls for bb. It adds a **Sentry Issues**
+sidebar panel and fetches issues from one or more configured connections.
 
 ## Showcase
 
@@ -14,6 +14,11 @@ projects, issue identifiers, tokens, or Sentry URLs.
 
 ![Sentry connection setup](assets/showcase/sentry-issues-setup.png)
 
+The issue detail workspace keeps navigation and issue identity visible together.
+Triage actions, permission-gated status changes, and Sentry navigation are
+grouped into separate action areas so the toolbar remains usable at narrower
+widths.
+
 ## Configure
 
 After installation, the Sentry Issues panel opens with an inline setup form.
@@ -21,7 +26,8 @@ Create separate named connections for personal and work accounts, or put
 multiple project slugs under one organization:
 
 - connection name and Sentry base URL
-- an auth token with read-only `project:read`, `event:read`, and `org:read` scopes
+- an auth token with `project:read`, `event:read`, and `org:read`; add
+  `event:write` or `event:admin` for status changes
 - organization slug
 - one or more project slugs, entered one per line or comma-separated
 - environment, time range, issue query, and initial visible list size
@@ -108,12 +114,13 @@ connection form, and a manual link always takes precedence. The first
 **Triage** action for an issue reopens its persisted linked thread; starting a
 new run is explicitly confirmed and preserves earlier links. Triage leaves the
 thread permission mode to the host and does not request a permission change;
-the triage prompt remains read-only. Related threads are stored in SQLite,
+the triage prompt remains read-only unless the user explicitly asks the agent
+to change issue status. Related threads are stored in SQLite,
 shown on the issue page, and removed with the connection's cached artifacts.
 
 The BB composer also provides a native @ mention provider for cached Sentry
 issues. Search is cache-backed to stay within the composer time budget; resolving
-a picked issue refreshes its read-only normalized context when possible and
+a picked issue refreshes its normalized context when possible and
 passes only bounded redacted data to the agent. No Sentry token is included.
 
 Assistant messages can render a live issue card when the exact Sentry identity
@@ -134,21 +141,26 @@ first assistant response. BB does not evaluate plugin message directives inside
 user prompts, so the initial prompt carries bounded issue context rather than
 raw directive markup.
 
-The plugin only makes bounded `GET` requests to Sentry and stores normalized
-issue snapshots for offline/read-through fallback. HTTPS is required for
-remote Sentry URLs; plain HTTP is accepted only for localhost, 127.0.0.1, or
-::1 development endpoints. Response bodies are capped at 512 KiB, normalized
-strings at 1,000 characters, nested values at bounded depth and entry counts,
+The plugin makes bounded read requests and issue-status updates to Sentry and
+stores normalized issue snapshots for offline/read-through fallback. HTTPS is
+required for remote Sentry URLs; plain HTTP is accepted only for localhost,
+127.0.0.1, or ::1 development endpoints. Response bodies are capped at
+512 KiB, normalized strings at 1,000 characters, nested values at bounded depth
+and entry counts,
 issue caches at 500 items per target, detail caches at 100 rows per target, and
 RPC outputs at their contract limits. Email addresses, IPv4/IPv6 addresses,
 sensitive fields, sensitive tag keys/values, URL credentials/query secrets,
 bearer-like values, and URL fragments are redacted before issue data reaches
 the UI or agent context. Tokens are never returned or logged.
 
-No resolve, ignore, assign, comment, or other Sentry mutation controls are
-exposed. The current token contract and implementation are read-only; adding a
-mutation would require verified token scopes, endpoint support, confirmation
-UX, and post-write cache reconciliation.
+Issue detail pages can **Resolve**, **Resolve in next release**, or **Reopen**
+issues with a confirmation step. Agents have the `sentry_update_issue_status`
+tool and must pass the exact issue identity plus `confirm: true`; status writes
+reconcile the local cache and publish an issue refresh signal. Status changes
+need Sentry's `event:write` (or `event:admin`) scope. The plugin checks each
+project's effective Sentry access before showing status controls or selecting
+the agent tool; if that permission cannot be verified, status changes stay
+hidden and blocked. Read-only tokens continue to work for browsing and triage.
 
 Project discovery uses Sentry's
 [organization projects API](https://docs.sentry.io/api/organizations/list-an-organizations-projects/);
@@ -169,4 +181,7 @@ npm install --include=dev
 npm run check
 npm test
 npm run build
+
+# After rebuilding a local checkout, reload the live plugin:
+bb plugin reload sentry-issues
 ```

@@ -103,6 +103,9 @@ export type SentryIssue = {
   permalink: string | null;
 };
 
+export const sentryIssueStatusValues = ["resolved", "resolvedInNextRelease", "unresolved"] as const;
+export type SentryIssueStatus = (typeof sentryIssueStatusValues)[number];
+
 export type SentryIssueTriageSummary = {
   isRunning: boolean;
   runCount: number;
@@ -1004,6 +1007,17 @@ export function buildOrganizationProjectsUrl(baseUrl: string, orgSlug: string): 
   return url;
 }
 
+export function buildProjectDetailUrl(
+  baseUrl: string,
+  orgSlug: string,
+  projectSlug: string,
+): URL {
+  return sentryResourceUrl(
+    baseUrl,
+    `/api/0/projects/${encodeURIComponent(orgSlug)}/${encodeURIComponent(projectSlug)}/`,
+  );
+}
+
 export function buildIssueDetailUrl(
   baseUrl: string,
   orgSlug: string,
@@ -1086,6 +1100,7 @@ async function fetchSentryResponse(
   url: URL,
   token: string,
   signal?: AbortSignal,
+  request: { method: "GET" | "PUT"; body?: string } = { method: "GET" },
 ): Promise<Response> {
   throwIfAborted(signal);
   const requestSignal = signal === undefined
@@ -1093,11 +1108,13 @@ async function fetchSentryResponse(
     : AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   try {
     return await fetch(url, {
-      method: "GET",
+      method: request.method,
       headers: {
         Accept: "application/json",
+        ...(request.body === undefined ? {} : { "Content-Type": "application/json" }),
         Authorization: "Bearer " + token,
       },
+      body: request.body,
       signal: requestSignal,
     });
   } catch (cause) {
@@ -1228,7 +1245,7 @@ export async function fetchSentryPage(
   throwIfAborted(signal);
   if (!response.ok) {
     if (response.status === 401) {
-      throw new SentryApiError(response.status, "Sentry rejected the token (401). Check its read-only scopes.");
+      throw new SentryApiError(response.status, "Sentry rejected the token (401). Check its scopes.");
     }
     if (response.status === 403) {
       throw new SentryApiError(response.status, "Sentry rejected the request (403). Check the token scopes and organization access.");
@@ -1263,6 +1280,63 @@ export async function fetchSentryJson(
   signal?: AbortSignal,
 ): Promise<unknown> {
   return (await fetchSentryPage(url, token, signal)).body;
+}
+
+export async function canUpdateSentryIssueStatus(
+  baseUrl: string,
+  orgSlug: string,
+  projectSlug: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    const body = record(await fetchSentryJson(
+      buildProjectDetailUrl(baseUrl, orgSlug, projectSlug),
+      token,
+      signal,
+    ));
+    return Array.isArray(body.access) && body.access.some((scope) =>
+      scope === "event:write" || scope === "event:admin",
+    );
+  } catch (cause) {
+    if (isAbortSignalError(cause, signal)) throw abortError(signal);
+    return false;
+  }
+}
+
+export async function updateSentryIssueStatus(
+  baseUrl: string,
+  orgSlug: string,
+  issueId: string,
+  status: SentryIssueStatus,
+  token: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetchSentryResponse(
+    buildIssueDetailUrl(baseUrl, orgSlug, issueId),
+    token,
+    signal,
+    {
+      method: "PUT",
+      body: JSON.stringify(status === "resolvedInNextRelease"
+        ? { status, statusDetails: { inNextRelease: true } }
+        : { status }),
+    },
+  );
+  throwIfAborted(signal);
+  if (!response.ok) {
+    if (response.status === 401) {
+      throw new SentryApiError(response.status, "Sentry rejected the token (401). Issue updates need event:write or event:admin.");
+    }
+    if (response.status === 403) {
+      throw new SentryApiError(response.status, "Sentry rejected the issue update (403). Check the token's event:write or event:admin scope and project access.");
+    }
+    if (response.status === 429) {
+      throw new SentryApiError(response.status, "Sentry rate-limited the issue update. Try again shortly.");
+    }
+    throw new SentryApiError(response.status, "Sentry issue update failed (" + response.status + ").");
+  }
+  await readSentryResponseText(response, signal);
 }
 
 export async function discoverSentryProjects(

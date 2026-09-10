@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
 import plugin from "../src/server.ts";
 
 let hostNumber = 0;
@@ -59,12 +62,14 @@ async function loadHost({
   tokens = {},
   fetchResponse = async () => response([]),
   sdk = {},
+  agentSkillIds = [],
 } = {}) {
   const previousFetch = globalThis.fetch;
   const host = createFakePluginHost({
     pluginId: "sentry-contract-" + (++hostNumber),
     settings: { connectionTokens: JSON.stringify(tokens) },
     sdk: { plugins: { updateSettings: () => undefined }, ...sdk },
+    agentSkillIds,
   });
   globalThis.fetch = (input, init) => fetchResponse(new URL(input), init);
   try {
@@ -190,6 +195,145 @@ test("reports newly detected unresolved issues in the issue badge", async () => 
     const third = await loaded.host.harness.behavior.callRpc("getIssueBadge", null);
     assert.equal(third.newIssueCount, 0);
     assert.equal(requestCount, 3);
+  } finally {
+    await loaded.cleanup();
+  }
+});
+
+test("updates issue status through the UI RPC and native agent tool", async () => {
+  const requests = [];
+  const loaded = await loadHost({
+    connections: [connection()],
+    tokens: { work: "write-token" },
+    agentSkillIds: ["sentry-issues"],
+    fetchResponse: async (url, init) => {
+      requests.push({ url, init });
+      if (init?.method === "PUT") return response({ status: "resolved" });
+      if (url.pathname === "/api/0/projects/acme/web/") {
+        return response({ access: ["project:read", "event:write"] });
+      }
+      if (url.pathname.endsWith("/events/")) return response([]);
+      if (url.pathname.includes("/issues/42/")) {
+        return response({ ...issue("42"), project: { slug: "web" } });
+      }
+      return response([issue("42")]);
+    },
+  });
+  try {
+    const { host } = loaded;
+    await host.harness.behavior.callRpc("refreshIssues", {
+      connectionId: "work",
+      projectSlug: "web",
+    });
+    const updated = await host.harness.behavior.callRpc("updateIssueStatus", {
+      connectionId: "work",
+      projectSlug: "web",
+      issueId: "42",
+      status: "resolvedInNextRelease",
+    });
+    assert.deepEqual(updated, {
+      updated: true,
+      issueId: "42",
+      shortId: "WEB-42",
+      status: "resolvedInNextRelease",
+    });
+    assert.deepEqual(JSON.parse(requests.find(({ init }) => init?.method === "PUT").init.body), {
+      status: "resolvedInNextRelease",
+      statusDetails: { inNextRelease: true },
+    });
+    const listed = await host.harness.behavior.callRpc("listIssues", {
+      connectionId: "work",
+      projectSlug: "web",
+    });
+    assert.equal(listed.issues[0].status, "resolved");
+    assert.ok(host.harness.realtimeSignals.some((signal) =>
+      signal.channel === "issues-changed" && signal.payload.issueId === "42",
+    ));
+
+    const connections = await host.harness.behavior.callRpc("getConnections", null);
+    assert.deepEqual(connections.connections[0].issueStatusWriteProjectSlugs, ["web"]);
+
+    const tool = host.harness.inspection.registrations.agentTools.find(
+      (registered) => registered.name === "sentry_update_issue_status",
+    );
+    assert.ok(tool);
+    const agentConfiguration = await host.harness.behavior.resolveAgentConfiguration(
+      {
+        thread: { id: "thread-test", title: null, parentThreadId: null, sourceThreadId: null },
+        project: { id: "project-test", kind: "standard", name: "Test", gitRemoteUrl: null },
+        environment: {
+          id: "environment-test",
+          name: null,
+          path: null,
+          workspaceProvisionType: "unmanaged",
+          branchName: null,
+        },
+        host: { id: "host-test", name: "Test" },
+        provider: {
+          id: "codex",
+          model: "test",
+          capabilities: { supportsNativeUserQuestion: false },
+        },
+        origin: { kind: null, pluginId: null },
+      },
+    );
+    assert.deepEqual(agentConfiguration.tools.map((registered) => registered.name), [
+      "sentry_update_issue_status",
+    ]);
+    assert.deepEqual(agentConfiguration.skills, ["sentry-issues"]);
+    const agentResult = await host.harness.behavior.callAgentTool("sentry_update_issue_status", {
+      connectionId: "work",
+      projectSlug: "web",
+      issueId: "42",
+      status: "unresolved",
+      confirm: true,
+    });
+    assert.match(agentResult, /Updated Sentry issue WEB-42 to unresolved/u);
+  } finally {
+    await loaded.cleanup();
+  }
+});
+
+test("hides and blocks issue status changes without verified write access", async () => {
+  const loaded = await loadHost({
+    connections: [connection()],
+    tokens: { work: "read-token" },
+    agentSkillIds: ["sentry-issues"],
+    fetchResponse: async (url) => url.pathname === "/api/0/projects/acme/web/"
+      ? response({ access: ["project:read", "event:read"] })
+      : response([issue("42")]),
+  });
+  try {
+    const connections = await loaded.host.harness.behavior.callRpc("getConnections", null);
+    assert.deepEqual(connections.connections[0].issueStatusWriteProjectSlugs, []);
+    await assert.rejects(
+      loaded.host.harness.behavior.callRpc("updateIssueStatus", {
+        connectionId: "work",
+        projectSlug: "web",
+        issueId: "42",
+        status: "resolved",
+      }),
+      /could not be verified/u,
+    );
+    const agentConfiguration = await loaded.host.harness.behavior.resolveAgentConfiguration({
+      thread: { id: "thread-read", title: null, parentThreadId: null, sourceThreadId: null },
+      project: { id: "project-read", kind: "standard", name: "Test", gitRemoteUrl: null },
+      environment: {
+        id: "environment-read",
+        name: null,
+        path: null,
+        workspaceProvisionType: "unmanaged",
+        branchName: null,
+      },
+      host: { id: "host-read", name: "Test" },
+      provider: {
+        id: "codex",
+        model: "test",
+        capabilities: { supportsNativeUserQuestion: false },
+      },
+      origin: { kind: null, pluginId: null },
+    });
+    assert.deepEqual(agentConfiguration.tools, []);
   } finally {
     await loaded.cleanup();
   }

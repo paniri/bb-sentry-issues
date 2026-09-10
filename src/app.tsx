@@ -40,6 +40,7 @@ import type {
   SentryConnectionHealth,
   SentryConnectionTestResult,
   SentryIssue,
+  SentryIssueStatus,
   SentryEventSummary,
   SentryIssueDetail,
   SentryIssueCard,
@@ -173,6 +174,7 @@ type SentryConnection = {
   filters: SentryFilters;
   configured: boolean;
   health: SentryConnectionHealth;
+  issueStatusWriteProjectSlugs: string[];
 };
 
 type SentryProjectLink = {
@@ -862,7 +864,7 @@ function ConnectionForm({
               autoComplete="new-password"
               value={authToken}
               onChange={(event) => setAuthToken(event.target.value)}
-              placeholder={connection?.configured === true ? "Leave blank to keep the saved token" : "Paste a read-only token"}
+              placeholder={connection?.configured === true ? "Leave blank to keep the saved token" : "Paste a Sentry token"}
               required={connection?.configured !== true}
               className={`${controlClass} pr-11 font-mono`}
             />
@@ -877,7 +879,7 @@ function ConnectionForm({
             </button>
           </span>
           <span className="mt-1 block text-xs font-normal text-muted-foreground">
-            Use a token with read-only project:read, event:read, and org:read scopes.
+            Use a token with project:read, event:read, org:read, and event:write scopes to enable status changes.
           </span>
         </label>
 
@@ -1350,13 +1352,13 @@ function SetupPage({
               <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-background/60 dark:text-foreground/60">Sentry / first connection</p>
               <h1 className="mt-2 text-2xl font-semibold tracking-tight md:text-3xl">Turn Sentry noise into work you can trust</h1>
               <p className="mt-3 max-w-2xl text-sm leading-6 text-background/70 dark:text-foreground/70">
-                Add a read-only connection, choose the projects you care about, and anchor triage to the matching local BB checkout.
+                Add a Sentry connection, choose the projects you care about, and anchor triage to the matching local BB checkout.
               </p>
             </div>
           </div>
           <div className="relative mt-7 grid gap-2 border-t border-background/10 pt-5 dark:border-foreground/10 sm:grid-cols-3">
             {[
-              { icon: Link2, title: "Connect", description: "Add a read-only Sentry token." },
+              { icon: Link2, title: "Connect", description: "Add a Sentry token with issue-write access." },
                 { icon: Search, title: "Choose", description: "Discover or enter project slugs." },
                 { icon: GitBranch, title: "Triage", description: "Link a local BB project." },
               ].map(({ icon: Icon, title, description }, index) => (
@@ -2908,6 +2910,9 @@ function IssueDetailPage({
   const { projects: localProjects } = useLocalProjects();
   const [triageLoading, setTriageLoading] = useState(false);
   const [triageError, setTriageError] = useState<string | null>(null);
+  const [statusAction, setStatusAction] = useState<SentryIssueStatus>("resolved");
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const detailData = useIssueDetail(connection.id, projectSlug, issueId);
   const manualLink = connection.projectLinks.find((link) => link.projectSlug === projectSlug) ?? null;
   const automaticLink = automaticLocalProjectLink(projectSlug, localProjects);
@@ -3006,86 +3011,152 @@ function IssueDetailPage({
     }
   };
 
+  const updateStatus = async () => {
+    const labels: Record<SentryIssueStatus, string> = {
+      resolved: "resolved",
+      resolvedInNextRelease: "resolved in the next release",
+      unresolved: "reopened",
+    };
+    if (!window.confirm(`Mark ${issue.shortId} as ${labels[statusAction]}?`)) return;
+    setStatusLoading(true);
+    setStatusError(null);
+    try {
+      await rpc.call("updateIssueStatus", {
+        connectionId: connection.id,
+        projectSlug,
+        issueId,
+        status: statusAction,
+      });
+      await detailData.refresh(true);
+    } catch (cause) {
+      setStatusError(errorMessage(cause));
+    } finally {
+      setStatusLoading(false);
+    }
+  };
+
 
   return (
     <div className="h-full min-h-0 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 bg-muted/20 p-4 md:p-6">
-        <div className="sticky top-0 z-10 -mx-1 rounded-2xl border border-border/80 bg-background/90 p-2 shadow-sm backdrop-blur md:-mx-2">
-          <div className="flex flex-wrap items-center gap-2">
-          <ActionButton
-            type="button"
-            icon={ArrowLeft}
-            onClick={onBack}
-            aria-label="Back to Sentry issues"
-          >
-            Back to issues
-          </ActionButton>
-          <div className="min-w-0 flex-1 border-l border-border/70 pl-3" title={connection.label + " · " + projectSlug}>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Issue workspace</p>
-            <p className="truncate text-xs text-foreground"><span className="font-medium">{connection.label}</span> · <span className="font-mono">{projectSlug}</span></p>
-          </div>
-          {linkedProjectId === null ? (
-            <span
-              className="hidden items-center gap-1.5 rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground sm:inline-flex"
-              title="Edit the Sentry connection to link this project to a local BB checkout"
-            >
-              <Link2 aria-hidden="true" className="size-3.5" />
-              Link a local project to enable triage
-            </span>
-          ) : (
-            <div className="flex flex-wrap gap-2">
-              {manualLink === null && automaticLink !== null ? (
-                <span
-                  className="hidden items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground lg:inline-flex"
-                  title={`Detected from the local BB project's git origin ${automaticLink.repository}`}
-                >
-                  <GitBranch aria-hidden="true" className="size-3.5" />
-                  Auto-linked via <span className="font-mono">{automaticLink.repository}</span>
-                </span>
-              ) : null}
-                <ActionButton
-                  type="button"
-                  icon={Sparkles}
-                  variant="primary"
-                onClick={() => void triage()}
-                disabled={triageLoading}
-                title={linkedProject === null ? "Start triage in the linked local BB project" : "Open the linked triage thread in " + linkedProject.name}
+        <div className="sticky top-0 z-10 -mx-1 rounded-2xl border border-border/80 bg-background/95 p-3 shadow-sm backdrop-blur md:-mx-2">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <ActionButton
+                type="button"
+                icon={ArrowLeft}
+                onClick={onBack}
+                aria-label="Back to Sentry issues"
+                className="shrink-0"
               >
-                {triageLoading ? "Opening…" : triageThreads.threads.length > 0 ? "Open triage" : "Start triage"}
+                Back to issues
               </ActionButton>
-              {triageThreads.threads.length === 0 ? null : (
-                <ActionButton
-                  type="button"
-                  icon={Plus}
-                  onClick={() => void triage(true)}
-                  disabled={triageLoading}
-                >
-                  New triage run
-                </ActionButton>
-              )}
+              <div className="min-w-0 border-l border-border/70 pl-3" title={connection.label + " · " + projectSlug}>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Issue workspace</p>
+                <p className="truncate text-xs text-foreground">
+                  <span className="font-medium">{connection.label}</span>
+                  <span className="px-1 text-muted-foreground" aria-hidden="true">·</span>
+                  <span className="font-mono">{projectSlug}</span>
+                </p>
+              </div>
             </div>
-          )}
-          {issue.permalink === null ? null : (
-            <UrlLink
-              className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              href={issue.permalink}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <ExternalLink aria-hidden="true" className="size-4" />
-              Open in Sentry
-            </UrlLink>
-          )}
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {issue.permalink === null ? null : (
+                <UrlLink
+                  className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  href={issue.permalink}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <ExternalLink aria-hidden="true" className="size-4" />
+                  Open in Sentry
+                </UrlLink>
+              )}
               <ActionButton
                 type="button"
                 icon={RefreshCw}
-            onClick={() => {
-              void detailData.refresh(true);
-            }}
-            disabled={detailData.loading}
-          >
-            {detailData.loading ? "Refreshing…" : "Refresh"}
-          </ActionButton>
+                aria-label={detailData.loading ? "Refreshing Sentry issue" : "Refresh Sentry issue"}
+                title={detailData.loading ? "Refreshing Sentry issue" : "Refresh Sentry issue"}
+                onClick={() => void detailData.refresh(true)}
+                disabled={detailData.loading}
+                className="px-2.5 sm:px-3"
+              >
+                <span className="hidden sm:inline">{detailData.loading ? "Refreshing…" : "Refresh"}</span>
+              </ActionButton>
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {linkedProjectId === null ? (
+                <span
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground"
+                  title="Edit the Sentry connection to link this project to a local BB checkout"
+                >
+                  <Link2 aria-hidden="true" className="size-3.5 shrink-0" />
+                  Link a local project to enable triage
+                </span>
+              ) : (
+                <>
+                  {manualLink === null && automaticLink !== null ? (
+                    <span
+                      className="hidden max-w-full items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground lg:inline-flex"
+                      title={`Detected from the local BB project's git origin ${automaticLink.repository}`}
+                    >
+                      <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+                      Auto-linked via <span className="truncate font-mono">{automaticLink.repository}</span>
+                    </span>
+                  ) : null}
+                  <div className="flex flex-wrap gap-2">
+                    <ActionButton
+                      type="button"
+                      icon={Sparkles}
+                      variant="primary"
+                      onClick={() => void triage()}
+                      disabled={triageLoading}
+                      title={linkedProject === null ? "Start triage in the linked local BB project" : "Open the linked triage thread in " + linkedProject.name}
+                    >
+                      {triageLoading ? "Opening…" : triageThreads.threads.length > 0 ? "Open triage" : "Start triage"}
+                    </ActionButton>
+                    {triageThreads.threads.length === 0 ? null : (
+                      <ActionButton
+                        type="button"
+                        icon={Plus}
+                        onClick={() => void triage(true)}
+                        disabled={triageLoading}
+                      >
+                        New triage run
+                      </ActionButton>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+            {connection.issueStatusWriteProjectSlugs.includes(projectSlug) ? (
+              <div className="flex shrink-0 items-center gap-2 rounded-xl border border-border/80 bg-muted/30 p-1.5">
+                <span className="hidden px-1 text-xs font-medium text-muted-foreground sm:inline">Status</span>
+                <label className="sr-only" htmlFor="sentry-issue-status-action">Change issue status</label>
+                <select
+                  id="sentry-issue-status-action"
+                  className="rounded-lg border border-border bg-background px-2.5 py-2 text-sm text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-60"
+                  value={statusAction}
+                  onChange={(event) => setStatusAction(event.target.value as SentryIssueStatus)}
+                  disabled={statusLoading}
+                >
+                  <option value="resolved">Resolve</option>
+                  <option value="resolvedInNextRelease">Resolve in next release</option>
+                  <option value="unresolved">Reopen</option>
+                </select>
+                <ActionButton
+                  type="button"
+                  icon={statusAction === "unresolved" ? RefreshCw : Check}
+                  onClick={() => void updateStatus()}
+                  disabled={statusLoading}
+                  className="shadow-sm"
+                >
+                  {statusLoading ? "Updating…" : "Apply"}
+                </ActionButton>
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -3150,6 +3221,11 @@ function IssueDetailPage({
         {triageError === null ? null : (
           <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
             Could not start triage: {triageError}
+          </div>
+        )}
+        {statusError === null ? null : (
+          <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+            Could not update the Sentry issue status: {statusError}
           </div>
         )}
 

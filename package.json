@@ -15,7 +15,7 @@
   },
   "bb": {
     "name": "Sentry Issues",
-    "description": "Read-only Sentry issue browser for BB.",
+    "description": "Sentry issue browser and status controls for BB.",
     "branding": {
       "icon": "Bug"
     },

@@ -20,6 +20,7 @@ import {
   buildIssuesUrl,
   aggregateIssues,
   buildOrganizationIssuesUrl,
+  canUpdateSentryIssueStatus,
   cachedBadgeState,
   countNewIssues,
   connectionHealth,
@@ -39,6 +40,7 @@ import {
   sentryErrorMessage,
   sortIssuesByRecent,
   testSentryConnection,
+  updateSentryIssueStatus,
   validateSentryBaseUrl,
   type SentryAggregatedIssueWithTriage,
   type SentryConnectionHealth,
@@ -54,6 +56,8 @@ import {
   type SentryIssueWithTriage,
   type SentryTriageThreadLink,
   type SentryIssue,
+  type SentryIssueStatus,
+  sentryIssueStatusValues,
   sentryIssueSeverityValues,
   issueBadgeSeverityValues,
 } from "./sentry-core.js";
@@ -420,6 +424,7 @@ const connectionSchema = storedConnectionSchema.extend({
 const connectionSummarySchema = connectionSchema.extend({
   configured: z.boolean(),
   health: connectionHealthSchema,
+  issueStatusWriteProjectSlugs: z.array(boundedStringSchema).max(50),
 }).strict();
 const storedConnectionsSchema = z.array(storedConnectionSchema).max(20);
 const tokenStoreSchema = z.record(
@@ -430,6 +435,18 @@ const issueDetailInputSchema = z.object({
   connectionId: z.string().min(1).max(80),
   projectSlug: z.string().min(1).max(200),
   issueId: z.string().min(1).max(200),
+}).strict();
+const updateIssueStatusInputSchema = issueDetailInputSchema.extend({
+  status: z.enum(sentryIssueStatusValues),
+}).strict();
+const updateIssueStatusAgentInputSchema = updateIssueStatusInputSchema.extend({
+  confirm: z.literal(true),
+}).strict();
+const updateIssueStatusResultSchema = z.object({
+  updated: z.literal(true),
+  issueId: boundedStringSchema,
+  shortId: boundedStringSchema,
+  status: z.enum(sentryIssueStatusValues),
 }).strict();
 const issueEventInputSchema = issueDetailInputSchema.extend({
   eventId: z.string().min(1).max(200),
@@ -550,6 +567,10 @@ export const rpcContract = defineRpcContract({
   refreshIssueDetail: {
     input: issueDetailInputSchema,
     output: issueDetailResultSchema,
+  },
+  updateIssueStatus: {
+    input: updateIssueStatusInputSchema,
+    output: updateIssueStatusResultSchema,
   },
   getIssueEvent: {
     input: issueEventInputSchema,
@@ -756,11 +777,13 @@ function connectionSummary(
   connection: SentryConnection,
   tokens: Record<string, string>,
   health: SentryConnectionHealth,
+  issueStatusWriteProjectSlugs: string[] = [],
 ) {
   return {
     ...connection,
     configured: typeof tokens[connection.id] === "string" && tokens[connection.id]!.trim() !== "",
     health,
+    issueStatusWriteProjectSlugs,
   };
 }
 
@@ -1228,6 +1251,97 @@ export default async function plugin(bb: BbPluginApi) {
     );
     pruneCache(current);
     return current;
+  }
+
+  const issueStatusWriteProjects = new Set<string>();
+  let issueStatusPermissionGeneration = 0;
+  let issueStatusPermissionCheck: {
+    generation: number;
+    promise: Promise<void>;
+  } | null = null;
+
+  function issueStatusPermissionKey(connectionId: string, projectSlug: string): string {
+    return connectionId + "\u0000" + projectSlug;
+  }
+
+  function invalidateIssueStatusPermissions(): void {
+    issueStatusPermissionGeneration += 1;
+    issueStatusWriteProjects.clear();
+  }
+
+  function issueStatusWriteProjectSlugs(connection: SentryConnection): string[] {
+    return connection.projectSlugs.filter((projectSlug) =>
+      issueStatusWriteProjects.has(issueStatusPermissionKey(connection.id, projectSlug)),
+    );
+  }
+
+  async function refreshIssueStatusPermissions(current: StoredConfiguration): Promise<void> {
+    const generation = issueStatusPermissionGeneration;
+    if (issueStatusPermissionCheck?.generation === generation) {
+      await issueStatusPermissionCheck.promise;
+      return;
+    }
+
+    const run = (async () => {
+      const targets = current.connections.flatMap((connection) =>
+        connection.projectSlugs.map((projectSlug) => ({ connection, projectSlug })),
+      );
+      const allowed = new Map<string, boolean>();
+      let nextTarget = 0;
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const index = nextTarget++;
+          if (index >= targets.length) return;
+          const target = targets[index]!;
+          let writable = false;
+          try {
+            const token = requestToken(current.tokens[target.connection.id]);
+            writable = await canUpdateSentryIssueStatus(
+              target.connection.baseUrl,
+              target.connection.orgSlug,
+              target.projectSlug,
+              token,
+            );
+          } catch {
+            writable = false;
+          }
+          allowed.set(
+            issueStatusPermissionKey(target.connection.id, target.projectSlug),
+            writable,
+          );
+        }
+      };
+      const workerCount = Math.min(MAX_REFRESH_CONCURRENCY, Math.max(1, targets.length));
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (generation !== issueStatusPermissionGeneration) return;
+      issueStatusWriteProjects.clear();
+      for (const [key, writable] of allowed) {
+        if (writable) issueStatusWriteProjects.add(key);
+      }
+    })();
+    issueStatusPermissionCheck = { generation, promise: run };
+    try {
+      await run;
+    } catch (cause) {
+      if (issueStatusPermissionCheck?.promise === run) issueStatusPermissionCheck = null;
+      throw cause;
+    }
+  }
+
+  async function assertIssueStatusWritePermission(
+    target: { connection: SentryConnection; token: string; projectSlug: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (await canUpdateSentryIssueStatus(
+      target.connection.baseUrl,
+      target.connection.orgSlug,
+      target.projectSlug,
+      target.token,
+      signal,
+    )) return;
+    throw new Error(
+      "Sentry issue status updates are unavailable: event:write or event:admin could not be verified for this project.",
+    );
   }
 
   const db = bb.storage.database();
@@ -2167,6 +2281,96 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function cacheIssueStatus(
+    connection: SentryConnection,
+    projectSlug: string,
+    issueId: string,
+    status: SentryIssueStatus,
+    operation: TargetOperation,
+  ): void {
+    const cachedStatus = status === "resolvedInNextRelease" ? "resolved" : status;
+    const fetchedAt = new Date().toISOString();
+    const snapshot = readSnapshot(connection, projectSlug);
+    if (snapshot !== null) {
+      const issues = snapshot.issues.map((issue) =>
+        issue.id === issueId ? { ...issue, status: cachedStatus } : issue,
+      );
+      writeSnapshot(
+        connection,
+        projectSlug,
+        issues,
+        fetchedAt,
+        snapshot.nextCursor,
+        snapshot.complete,
+        snapshot.warning,
+        snapshot.newIssueCount,
+        operation,
+      );
+    }
+    const detail = readIssueDetail(connection, projectSlug, issueId);
+    if (detail !== null) {
+      writeIssueDetail(
+        connection,
+        projectSlug,
+        issueId,
+        { ...detail.issue, status: cachedStatus },
+        fetchedAt,
+        detail.warning,
+        operation,
+      );
+    }
+  }
+
+  async function updateIssueStatusForTarget(
+    target: { connection: SentryConnection; token: string; projectSlug: string },
+    input: { issueId: string; status: SentryIssueStatus },
+    operation: TargetOperation,
+  ): Promise<{
+    updated: true;
+    issueId: string;
+    shortId: string;
+    status: SentryIssueStatus;
+  }> {
+    const issueId = input.issueId.trim();
+    if (issueId === "") throw new Error("Choose a Sentry issue before updating its status.");
+    await assertIssueStatusWritePermission(target, operation.signal);
+    const refreshed = await refreshIssueDetail(
+      target.connection,
+      target.token,
+      target.projectSlug,
+      issueId,
+      operation,
+    );
+    await updateSentryIssueStatus(
+      target.connection.baseUrl,
+      target.connection.orgSlug,
+      issueId,
+      input.status,
+      target.token,
+      operation.signal,
+    );
+    operation.assertActive();
+    cacheIssueStatus(
+      target.connection,
+      target.projectSlug,
+      issueId,
+      input.status,
+      operation,
+    );
+    bb.realtime.publish("issues-changed", {
+      connectionId: target.connection.id,
+      projectSlug: target.projectSlug,
+      issueId,
+      status: input.status,
+    });
+    return {
+      updated: true,
+      issueId,
+      shortId: refreshed.issue.shortId,
+      status: input.status,
+    };
+  }
+
   type RefreshSummary = {
     targets: number;
     succeeded: number;
@@ -2709,7 +2913,7 @@ export default async function plugin(bb: BbPluginApi) {
       "2. Identify the most likely root cause and the affected code path.",
       "3. Report concrete evidence, reproduction or validation steps, and a recommended fix.",
       "",
-      "Do not edit files, change deployment configuration, or post to Sentry during triage. Keep Sentry read-only. The host controls this thread's permission mode; do not request or bypass its filesystem safeguards.",
+      "Do not edit files, change deployment configuration, or change Sentry issue status during triage unless the user explicitly asks. If asked, use the Sentry status tool only with the exact trusted identity above. The host controls this thread's permission mode; do not request or bypass its filesystem safeguards.",
     ].join("\n"), MAX_AGENT_CONTEXT_LENGTH);
   }
 
@@ -2840,16 +3044,55 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.idle", publishTriageThreadStatus);
   bb.events.on("thread.failed", publishTriageThreadStatus);
 
+  bb.agents.registerTool({
+    name: "sentry_update_issue_status",
+    description: "Change a Sentry issue status after the user explicitly asks.",
+    instructions: "Use only after an explicit user request. Pass the exact connectionId, projectSlug, and Sentry issueId from the issue context. Choose resolved, resolvedInNextRelease, or unresolved, and pass confirm=true.",
+    presentation: {
+      label: {
+        pending: "Updating Sentry issue",
+        completed: "Updated Sentry issue",
+      },
+    },
+    parameters: updateIssueStatusAgentInputSchema,
+    async execute(input, context) {
+      const current = await currentConfiguration();
+      const target = targetFor(current, input.connectionId, input.projectSlug);
+      const result = await runTargetOperation(
+        target.connection.id,
+        target.projectSlug,
+        context.signal,
+        (operation) => updateIssueStatusForTarget(target, input, operation),
+      );
+      return `Updated Sentry issue ${result.shortId} to ${result.status}.`;
+    },
+  });
+  bb.agents.configure(() => {
+    if (issueStatusWriteProjects.size === 0) {
+      const current = parseStoredConfiguration(
+        { connectionTokens: managedConnectionTokens },
+        storedConnections,
+      );
+      void refreshIssueStatusPermissions(current).catch(() => undefined);
+    }
+    return {
+      tools: issueStatusWriteProjects.size === 0 ? [] : ["sentry_update_issue_status"],
+      skills: ["sentry-issues"],
+    };
+  });
 
   bb.rpc.register(rpcContract, {
     getConnections: async () => {
       const current = await currentConfiguration();
+      invalidateIssueStatusPermissions();
+      await refreshIssueStatusPermissions(current);
       return {
         connections: current.connections.map((connection) =>
           connectionSummary(
             connection,
             current.tokens,
             readConnectionHealth(connection.id, connection.projectSlugs),
+            issueStatusWriteProjectSlugs(connection),
           ),
         ),
       };
@@ -2902,6 +3145,7 @@ export default async function plugin(bb: BbPluginApi) {
       const nextConnectionTokens = JSON.stringify({ ...current.tokens, [connection.id]: token });
       const previousConnections = storedConnections;
       const previousConnectionTokens = managedConnectionTokens ?? "";
+      invalidateIssueStatusPermissions();
 
       const persist = async () => {
         let metadataAttempted = false;
@@ -2941,6 +3185,9 @@ export default async function plugin(bb: BbPluginApi) {
         ? await withConnectionExclusive(connection.id, persist)
         : await persist();
       reviveConnection(connection.id);
+      void currentConfiguration()
+        .then((next) => refreshIssueStatusPermissions(next))
+        .catch(() => undefined);
       try {
         bb.realtime.publish("connections-changed", {});
       } catch {
@@ -3061,6 +3308,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
           return { removed: true as const };
         }, true);
+        invalidateIssueStatusPermissions();
         if (connectionOperations.get(connection.id) === operationState && operationState.active === 0) {
           connectionOperations.delete(connection.id);
         }
@@ -3348,6 +3596,19 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
         },
+      );
+    },
+    updateIssueStatus: async (input) => {
+      const target = targetFor(
+        await currentConfiguration(),
+        input.connectionId,
+        input.projectSlug,
+      );
+      return await runTargetOperation(
+        target.connection.id,
+        target.projectSlug,
+        undefined,
+        (operation) => updateIssueStatusForTarget(target, input, operation),
       );
     },
     getIssueEvent: async (input) => {
