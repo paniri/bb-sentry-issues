@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -154,8 +158,12 @@ test("registers secret settings and restores externally edited credentials", asy
     });
     await new Promise((resolve) => setImmediate(resolve));
     const updates = host.harness.inspection.sdk.callsTo("plugins.updateSettings");
-    assert.equal(updates.length, 1);
-    assert.equal(updates[0][0].values.connectionTokens, JSON.stringify({ work: token }));
+    assert.equal(updates.length, 2);
+    const migrated = JSON.parse(updates[0][0].values.connectionTokens).work;
+    assert.equal(migrated.token, token);
+    assert.equal(migrated.baseUrl, connection().baseUrl);
+    assert.equal(migrated.orgSlug, connection().orgSlug);
+    assert.deepEqual(updates[0][0].values, updates[1][0].values);
     assert.equal(JSON.stringify(await host.harness.behavior.callRpc("getConnections", null)).includes(token), false);
   } finally {
     await loaded.cleanup();
@@ -257,26 +265,29 @@ test("updates issue status through the UI RPC and native agent tool", async () =
       (registered) => registered.name === "sentry_update_issue_status",
     );
     assert.ok(tool);
-    const agentConfiguration = await host.harness.behavior.resolveAgentConfiguration(
-      {
-        thread: { id: "thread-test", title: null, parentThreadId: null, sourceThreadId: null },
-        project: { id: "project-test", kind: "standard", name: "Test", gitRemoteUrl: null },
-        environment: {
-          id: "environment-test",
-          name: null,
-          path: null,
-          workspaceProvisionType: "unmanaged",
-          branchName: null,
-        },
-        host: { id: "host-test", name: "Test" },
-        provider: {
-          id: "codex",
-          model: "test",
-          capabilities: { supportsNativeUserQuestion: false },
-        },
-        origin: { kind: null, pluginId: null },
+    const context = {
+      thread: { id: "thread-test", title: null, parentThreadId: null, sourceThreadId: null },
+      project: { id: "project-test", kind: "standard", name: "Test", gitRemoteUrl: null },
+      environment: {
+        id: "environment-test",
+        name: null,
+        path: null,
+        workspaceProvisionType: "unmanaged",
+        branchName: null,
       },
-    );
+      host: { id: "host-test", name: "Test" },
+      provider: {
+        id: "codex",
+        model: "test",
+        capabilities: { supportsNativeUserQuestion: false },
+      },
+      origin: { kind: null, pluginId: null },
+    };
+    const investigation = await host.harness.behavior.resolveAgentConfiguration({
+      ...context, origin: { kind: null, pluginId: host.bb.pluginId },
+    });
+    assert.deepEqual(investigation.tools, []);
+    const agentConfiguration = await host.harness.behavior.resolveAgentConfiguration(context);
     assert.deepEqual(agentConfiguration.tools.map((registered) => registered.name), [
       "sentry_update_issue_status",
     ]);
@@ -288,7 +299,7 @@ test("updates issue status through the UI RPC and native agent tool", async () =
       status: "unresolved",
       confirm: true,
     });
-    assert.match(agentResult, /Updated Sentry issue WEB-42 to unresolved/u);
+    assert.match(agentResult, /Updated Sentry issue to unresolved/u);
   } finally {
     await loaded.cleanup();
   }
@@ -627,11 +638,15 @@ test("serves bounded mention and triage context before removing every artifact",
   }
 });
 
-test("auto-links a unique BB repository and lets a manual link override it", async () => {
+test("auto-links a unique BB repository and lets a manual link override it", async (t) => {
+  const checkout = await mkdtemp(join(tmpdir(), "sentry-origin-"));
+  t.after(() => rm(checkout, { recursive: true, force: true }));
+  execFileSync("git", ["init", "--quiet", checkout]);
+  execFileSync("git", ["-C", checkout, "remote", "add", "origin", "https://example.test/fixture/bb-sentry-issues.git"]);
   const repositoryProject = {
     id: "auto-project",
     name: "Automatically detected",
-    sources: [{ type: "local_path", path: process.cwd() }],
+    sources: [{ type: "local_path", path: checkout }],
   };
   const manualProject = {
     id: "manual-project",
@@ -661,7 +676,7 @@ test("auto-links a unique BB repository and lets a manual link override it", asy
   try {
     const localProjects = await loaded.host.harness.behavior.callRpc("getLocalProjects", null);
     assert.deepEqual(localProjects.projects.find((project) => project.id === "auto-project")?.repositories, [
-      "MacHatter1/bb-sentry-issues",
+      "fixture/bb-sentry-issues",
     ]);
     await loaded.host.harness.behavior.callRpc("triageIssue", {
       connectionId: "work",
@@ -706,5 +721,118 @@ test("auto-links a unique BB repository and lets a manual link override it", asy
     assert.equal(manualLoaded.host.harness.inspection.sdk.callsTo("threads.spawn")[0][0].projectId, "manual-project");
   } finally {
     await manualLoaded.cleanup();
+  }
+});
+
+
+test("binds legacy credentials across discovery, testing, editing and subsequent sync", async () => {
+  const saved = { ...connection(), baseUrl: "https://sentry.example.test:8443/install" };
+  const equivalent = "https://SENTRY.example.test:8443/install/";
+  const replacement = { ...saved, baseUrl: "http://localhost:9000/another", orgSlug: "other" };
+  const requests = [];
+  const loaded = await loadHost({
+    connections: [saved],
+    tokens: { work: "dummy-old" },
+    fetchResponse: (url, init) => {
+      requests.push({ url, init });
+      return response([]);
+    },
+  });
+  const call = (method, input) => loaded.host.harness.behavior.callRpc(method, input);
+  const projects = saved.projectSlugs;
+  const draft = { id: saved.id, baseUrl: equivalent, orgSlug: saved.orgSlug };
+  try {
+    for (const change of [
+      { baseUrl: "https://another.example.test/install" },
+      { baseUrl: "https://sentry.example.test/install" },
+      { baseUrl: saved.baseUrl + "-other" },
+      { orgSlug: "other" },
+    ]) {
+      const proposed = { ...draft, ...change };
+      await assert.rejects(call("discoverProjects", proposed), /Enter a Sentry auth token/);
+      await assert.rejects(call("testConnection", { ...proposed, projectSlugs: projects }), /Enter a Sentry auth token/);
+      await assert.rejects(call("saveConnection", { ...saved, ...change }), /Enter a Sentry auth token/);
+    }
+    assert.equal(requests.length, 0);
+    await call("discoverProjects", draft);
+    await call("testConnection", { ...draft, projectSlugs: projects });
+    await call("saveConnection", { ...saved, label: "Renamed", baseUrl: equivalent });
+    await call("refreshAllIssues", null);
+    assert.ok(requests.length >= 4);
+    for (const { url, init } of requests) {
+      assert.equal(url.origin, "https://sentry.example.test:8443");
+      assert.ok(url.pathname.startsWith("/install/api/0/"));
+      assert.equal(init.redirect, "error");
+      assert.equal(init.headers.Authorization, "Bearer dummy-old");
+    }
+
+    const probe = { id: saved.id, baseUrl: replacement.baseUrl, orgSlug: replacement.orgSlug, authToken: "dummy-new" };
+    await call("discoverProjects", probe);
+    await call("testConnection", { ...probe, projectSlugs: projects });
+    const updated = await call("saveConnection", { ...replacement, authToken: "dummy-new" });
+    assert.equal(updated.health.lastTestedAt, null);
+    await call("refreshAllIssues", null);
+    const newRequests = requests.filter(({ url }) => url.origin === "http://localhost:9000");
+    assert.ok(newRequests.some(({ url }) => url.pathname === "/another/api/0/projects/other/web/issues/"));
+    assert.ok(newRequests.every(({ init }) => init.headers.Authorization === "Bearer dummy-new" && init.redirect === "error"));
+    const writes = loaded.host.harness.inspection.sdk.callsTo("plugins.updateSettings");
+    const persisted = JSON.parse(writes.at(-1)[0].values.connectionTokens).work;
+    assert.equal(persisted.baseUrl, replacement.baseUrl);
+    assert.equal(persisted.orgSlug, "other");
+    assert.equal(persisted.token, "dummy-new");
+    assert.doesNotMatch(JSON.stringify(await loaded.host.bb.storage.kv.get("sentry-connections")), /dummy-/);
+  } finally {
+    await loaded.cleanup();
+  }
+});
+
+test("a persisted destination mismatch requires re-entry before sync", async () => {
+  const saved = connection();
+  let requests = 0;
+  const loaded = await loadHost({
+    connections: [saved],
+    tokens: { work: { token: "dummy-old", baseUrl: saved.baseUrl + "/old", orgSlug: saved.orgSlug, cacheId: crypto.randomUUID() } },
+    fetchResponse: () => { requests++; return response([]); },
+  });
+  try {
+    const call = (method, input) => loaded.host.harness.behavior.callRpc(method, input);
+    assert.equal((await call("getConnections", null)).connections[0].configured, false);
+    await assert.rejects(call("refreshIssues", { connectionId: "work", projectSlug: "web" }), /authToken/);
+    await assert.rejects(call("saveConnection", saved), /Enter a Sentry auth token/);
+    assert.equal(requests, 0);
+  } finally {
+    await loaded.cleanup();
+  }
+});
+
+test("failed rebinding restores metadata and secret and retains cached issue identity", async () => {
+  const saved = connection();
+  const next = { ...saved, baseUrl: saved.baseUrl + "/other", authToken: "dummy-new" };
+  const loaded = await loadHost({
+    connections: [saved], tokens: { work: "dummy-old" },
+    fetchResponse: (url) => response(url.pathname.includes("/other/") ? [] : [issue("old")]),
+  });
+  const { host } = loaded;
+  const call = (method, input) => host.harness.behavior.callRpc(method, input);
+  const target = { connectionId: "work", projectSlug: "web" };
+  try {
+    await call("refreshIssues", target);
+    const db = host.bb.storage.database();
+    db.prepare("INSERT INTO triage_thread_links VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "work", "web", "old", "old-thread", "local", new Date().toISOString(), null, null,
+    );
+    db.exec("CREATE TRIGGER refuse_clear BEFORE DELETE ON issue_snapshots BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    await assert.rejects(call("saveConnection", next), /fixture failure/);
+    const writes = host.harness.inspection.sdk.callsTo("plugins.updateSettings");
+    assert.deepEqual(writes.at(-1)[0].values, writes[0][0].values);
+    assert.deepEqual(await host.bb.storage.kv.get("sentry-connections"), [saved]);
+    assert.equal((await call("listIssues", target)).issues[0].id, "old");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM triage_thread_links").get().n, 1);
+    db.exec("DROP TRIGGER refuse_clear");
+    await call("saveConnection", next);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM triage_thread_links").get().n, 0);
+    assert.deepEqual((await call("listIssues", target)).issues, []);
+  } finally {
+    await loaded.cleanup();
   }
 });

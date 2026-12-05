@@ -763,7 +763,7 @@ export function normalizeIssue(input: unknown): SentryIssue {
   const environments = Array.from(
     new Set(
       stringValues(issue.environments ?? issue.environment)
-        .map(redactPii)
+        .map((environment) => redactPii(environment))
         .filter(Boolean),
     ),
   ).slice(0, 8);
@@ -926,10 +926,21 @@ export function validateSentryBaseUrl(value: string): URL {
   if (base.username !== "" || base.password !== "") {
     throw new Error("Sentry base URL must not contain credentials.");
   }
-  if (base.search !== "" || base.hash !== "") {
+  if (base.href.includes("?") || base.href.includes("#")) {
     throw new Error("Sentry base URL must not contain a query or fragment.");
   }
   return base;
+}
+
+export function canonicalSentryBaseUrl(value: string): string {
+  return validateSentryBaseUrl(value.trim()).href.replace(/\/+$/u, "");
+}
+
+function resourceSegment(value: string): string {
+  if (value.includes("%") || value.includes("\\") || value.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error("Invalid Sentry resource identifier.");
+  }
+  return encodeURIComponent(value);
 }
 
 function sentryResourceUrl(baseUrl: string, pathname: string): URL {
@@ -975,7 +986,7 @@ export function buildIssuesUrl(
 ): URL {
   return issueUrl(
     baseUrl,
-    `/api/0/projects/${encodeURIComponent(orgSlug)}/${encodeURIComponent(projectSlug)}/issues/`,
+    `/api/0/projects/${resourceSegment(orgSlug)}/${resourceSegment(projectSlug)}/issues/`,
     filters,
   );
 }
@@ -992,7 +1003,7 @@ export function buildOrganizationIssuesUrl(
     cursor?: string | null;
   },
 ): URL {
-  const url = issueUrl(baseUrl, `/api/0/organizations/${encodeURIComponent(orgSlug)}/issues/`, filters);
+  const url = issueUrl(baseUrl, `/api/0/organizations/${resourceSegment(orgSlug)}/issues/`, filters);
   url.searchParams.append("project", projectSlug);
   return url;
 }
@@ -1001,7 +1012,7 @@ export function buildOrganizationIssuesUrl(
 export function buildOrganizationProjectsUrl(baseUrl: string, orgSlug: string): URL {
   const url = sentryResourceUrl(
     baseUrl,
-    "/api/0/organizations/" + encodeURIComponent(orgSlug) + "/projects/",
+    "/api/0/organizations/" + resourceSegment(orgSlug) + "/projects/",
   );
   url.searchParams.set("per_page", "100");
   return url;
@@ -1014,7 +1025,7 @@ export function buildProjectDetailUrl(
 ): URL {
   return sentryResourceUrl(
     baseUrl,
-    `/api/0/projects/${encodeURIComponent(orgSlug)}/${encodeURIComponent(projectSlug)}/`,
+    `/api/0/projects/${resourceSegment(orgSlug)}/${resourceSegment(projectSlug)}/`,
   );
 }
 
@@ -1026,7 +1037,7 @@ export function buildIssueDetailUrl(
 ): URL {
   const url = sentryResourceUrl(
     baseUrl,
-    `/api/0/organizations/${encodeURIComponent(orgSlug)}/issues/${encodeURIComponent(issueId)}/`,
+    `/api/0/organizations/${resourceSegment(orgSlug)}/issues/${resourceSegment(issueId)}/`,
   );
   if (environment.trim() !== "") url.searchParams.set("environment", environment.trim());
   return url;
@@ -1040,7 +1051,7 @@ export function buildEventDetailUrl(
 ): URL {
   return sentryResourceUrl(
     baseUrl,
-    `/api/0/projects/${encodeURIComponent(orgSlug)}/${encodeURIComponent(projectSlug)}/events/${encodeURIComponent(eventId)}/`,
+    `/api/0/projects/${resourceSegment(orgSlug)}/${resourceSegment(projectSlug)}/events/${resourceSegment(eventId)}/`,
   );
 }
 
@@ -1109,6 +1120,7 @@ async function fetchSentryResponse(
   try {
     return await fetch(url, {
       method: request.method,
+      redirect: "error",
       headers: {
         Accept: "application/json",
         ...(request.body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -1499,7 +1511,7 @@ export function buildIssueEventsUrl(
 ): URL {
   const url = sentryResourceUrl(
     baseUrl,
-    `/api/0/organizations/${encodeURIComponent(orgSlug)}/issues/${encodeURIComponent(issueId)}/events/`,
+    `/api/0/organizations/${resourceSegment(orgSlug)}/issues/${resourceSegment(issueId)}/events/`,
   );
   url.searchParams.set("statsPeriod", filters.timeRange);
   if (filters.environment.trim() !== "") url.searchParams.set("environment", filters.environment.trim());

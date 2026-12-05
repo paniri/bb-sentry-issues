@@ -901,3 +901,21 @@ test("requires project identity and matches event identity at the shared resourc
   assert.equal(eventBelongsToIssue({ eventID: "event-1" }, "42", "web"), false);
   assert.equal(eventBelongsToIssue({ eventID: "event-1" }, "42", "web", true), true);
 });
+
+
+test("refuses authenticated read and write redirects at the transport boundary", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    calls.push([init.method, init.redirect]);
+    return new Response(null, { status: 307, headers: { location: "https://unused.example.test" } });
+  });
+  const url = new URL("https://sentry.example.test/prefix/api/0/");
+  await assert.rejects(fetchSentryPage(url, "dummy-token"), /307/);
+  await assert.rejects(updateSentryIssueStatus(url.origin, "org", "42", "resolved", "dummy-token"), /307/);
+  assert.deepEqual(calls, [["GET", "error"], ["PUT", "error"]]);
+});
+
+test("preserves normalized environment names and rejects dot resource identifiers", () => {
+  assert.deepEqual(normalizeIssue({ environments: ["prod", "beta"] }).environments, ["prod", "beta"]);
+  assert.throws(() => buildIssueDetailUrl("https://sentry.example.test", "acme", "..", ""), /resource identifier/);
+});

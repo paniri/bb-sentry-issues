@@ -10,7 +10,7 @@
   "homepage": "https://github.com/MacHatter1/bb-sentry-issues",
   "type": "module",
   "engines": {
-    "bb": ">=0.40",
+    "bb": ">=0.48.1",
     "bbPluginSdk": ">=0.4.21"
   },
   "bb": {
@@ -27,7 +27,7 @@
   },
   "dependencies": {
     "lucide-react": "^1.37.0",
-    "zod": "^4.3.6"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.4.21",
@@ -50,7 +50,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cron-parser": "^5.10.0",
-    "hono": "^4.11.9",
+    "hono": "^4.13.23",
     "jsdom": "^29.1.1",
     "sonner": "^1.7.4",
     "tailwind-merge": "^3.4.0",

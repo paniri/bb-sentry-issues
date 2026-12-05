@@ -293,7 +293,7 @@ test("rejects metadata that would exceed the BB KV limit before touching secrets
       /256 KiB/iu,
     );
     assert.deepEqual(await loaded.host.bb.storage.kv.get("sentry-connections"), before);
-    assert.equal(loaded.host.harness.sdk.callsTo("plugins.updateSettings").length, 0);
+    assert.equal(loaded.host.harness.sdk.callsTo("plugins.updateSettings").length, 1); // Startup migration only.
   } finally {
     await cleanup(loaded);
   }
@@ -326,6 +326,46 @@ test("rolls back metadata and keeps SQLite artifacts when connection removal sec
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM issue_snapshots WHERE connection_id = 'work'").get().count, 1);
     const connections = await loaded.host.harness.behavior.callRpc("getConnections", null);
     assert.deepEqual(connections.connections.map((item) => item.id), ["work"]);
+  } finally {
+    await cleanup(loaded);
+  }
+});
+
+
+test("editing a destination supersedes active refresh and schedules sync with the new credential", async () => {
+  const saved = connection("work");
+  const started = deferred();
+  let requestsAfterEdit = 0;
+  let aborted = false;
+  const loaded = await loadHost({
+    connections: [saved],
+    tokens: { work: "dummy-first" },
+    fetchResponse: (url, init) => {
+      if (url.pathname.startsWith("/next/")) {
+        assert.equal(init.headers.Authorization, "Bearer dummy-next");
+        if (url.pathname.endsWith("/issues/")) requestsAfterEdit++;
+        return response([issue("new")]);
+      }
+      assert.equal(init.headers.Authorization, "Bearer dummy-first");
+      started.resolve();
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(init.signal.reason);
+        }, { once: true });
+      });
+    },
+  });
+  const call = (method, input) => loaded.host.harness.behavior.callRpc(method, input);
+  try {
+    const refresh = call("refreshAllIssues", null);
+    await started.promise;
+    await call("saveConnection", { ...saved, baseUrl: saved.baseUrl + "/next", authToken: "dummy-next" });
+    await refresh;
+    await waitFor(() => requestsAfterEdit > 0);
+    assert.ok(aborted);
+    const listed = await call("listIssues", { connectionId: "work", projectSlug: "web" });
+    assert.deepEqual(listed.issues.map((item) => item.id), ["new"]);
   } finally {
     await cleanup(loaded);
   }

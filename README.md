@@ -21,6 +21,9 @@ widths.
 
 ## Configure
 
+This fork requires BB 0.48.1 or later. That version checks the selected
+provider's Plan capability before it creates an investigation thread.
+
 After installation, the Sentry Issues panel opens with an inline setup form.
 Create separate named connections for personal and work accounts, or put
 multiple project slugs under one organization:
@@ -52,8 +55,9 @@ bb plugin install ./bb-sentry-issues
 bb plugin install .
 ```
 
-Use **Edit connection** to add projects later without re-entering the token,
-change filters, or update the base URL. **Discover projects** follows Sentry's
+Use **Edit connection** to add projects or change filters with the saved token. Changing the base URL (including a self-hosted path prefix)
+or organization requires entering a token explicitly. Authenticated requests reject redirects.
+The first startup after upgrade binds each legacy token to the destination saved at that time. **Discover projects** follows Sentry's
 cursor pagination up to 500 projects and loads them into selectable checkboxes.
 If Sentry omits a usable cursor, repeats a cursor, or reaches the safe page
 bound, the form explicitly says the discovered list may be incomplete; manual
@@ -112,16 +116,24 @@ this plugin from BB's project list; it does not depend on the GitHub Extended
 plugin. Ambiguous or unmatched repositories can be linked manually in the
 connection form, and a manual link always takes precedence. The first
 **Triage** action for an issue reopens its persisted linked thread; starting a
-new run is explicitly confirmed and preserves earlier links. Triage leaves the
-thread permission mode to the host and does not request a permission change;
-the triage prompt remains read-only unless the user explicitly asks the agent
-to change issue status. Related threads are stored in SQLite,
+new run is explicitly confirmed and preserves earlier links. New investigations request the provider's structured Plan action and BB's
+`accept-edits` permission mode. BB supports `accept-edits`, `auto` and `full`.
+The first uses a writable workspace with user-reviewed escalation. Plan mode
+asks the provider to investigate and propose a plan for approval before execution.
+The thread has no read-only filesystem guarantee. BB rejects providers without a
+Plan action. The plugin never retries as an ordinary turn and withholds its Sentry
+status tool from its own investigation threads. Reopening an existing thread keeps
+that thread's original permissions and history. Related thread links are stored in SQLite,
 shown on the issue page, and removed with the connection's cached artifacts.
 
 The BB composer also provides a native @ mention provider for cached Sentry
 issues. Search is cache-backed to stay within the composer time budget; resolving
 a picked issue refreshes its normalized context when possible and
-passes only bounded redacted data to the agent. No Sentry token is included.
+shares the same allowlist as triage: validated route identifiers, severity,
+occurrence count, recognized exception classes and numeric stack positions with
+in-app flags. Free-text issue titles and messages, paths, source lines, tags,
+breadcrumbs, URLs, request data, user data and extra fields stay out of these
+model inputs. The provider can also inspect code in the linked project during triage.
 
 Assistant messages can render a live issue card when the exact Sentry identity
 is available. Emit the directive on its own line using the connection id,

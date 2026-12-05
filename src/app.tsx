@@ -34,7 +34,7 @@ import { definePluginApp, UrlLink, useBbNavigate, useRealtime, useRpc } from "@g
 import type { rpcContract } from "./server";
 import { automaticLocalProjectLink } from "./project-linking";
 import type { LocalProjectIdentity } from "./project-linking";
-import { issueBadgeEntries, issueRouteKey, splitProjectSlugs } from "./sentry-core";
+import { canonicalSentryBaseUrl, issueBadgeEntries, issueRouteKey, splitProjectSlugs } from "./sentry-core";
 import type {
   SentryAggregatedIssueWithTriage,
   SentryConnectionHealth,
@@ -165,6 +165,7 @@ function MetricCard({
 }
 
 type SentryConnection = {
+  cacheId: string | null;
   id: string;
   label: string;
   orgSlug: string;
@@ -718,6 +719,14 @@ function ConnectionForm({
   const [error, setError] = useState<string | null>(null);
   const projects = splitProjectSlugs(projectSlugs);
 
+  let canReuseToken = false;
+  try {
+    canReuseToken = connection?.configured === true &&
+      connection.orgSlug === orgSlug.trim() && connection.baseUrl === canonicalSentryBaseUrl(baseUrl);
+  } catch {
+    // The form may contain an incomplete URL while the user is typing.
+  }
+
   const discover = async () => {
     setDiscovering(true);
     setError(null);
@@ -794,7 +803,7 @@ function ConnectionForm({
       setError("Enter at least one project slug.");
       return;
     }
-    if (connection?.configured !== true && authToken.trim() === "") {
+    if (!canReuseToken && authToken.trim() === "") {
       setError("Enter a Sentry auth token for this connection.");
       return;
     }
@@ -864,8 +873,8 @@ function ConnectionForm({
               autoComplete="new-password"
               value={authToken}
               onChange={(event) => setAuthToken(event.target.value)}
-              placeholder={connection?.configured === true ? "Leave blank to keep the saved token" : "Paste a Sentry token"}
-              required={connection?.configured !== true}
+              placeholder={canReuseToken ? "Leave blank to keep the saved token" : "Paste a Sentry token"}
+              required={!canReuseToken}
               className={`${controlClass} pr-11 font-mono`}
             />
             <button
@@ -879,7 +888,7 @@ function ConnectionForm({
             </button>
           </span>
           <span className="mt-1 block text-xs font-normal text-muted-foreground">
-            Use a token with project:read, event:read, org:read, and event:write scopes to enable status changes.
+            Enter a token when changing the base URL or organization. Use read scopes for triage. Add event:write only for status changes.
           </span>
         </label>
 
@@ -2987,12 +2996,16 @@ function IssueDetailPage({
   const selectedEvent = selectedEventData.event ?? selectedEventSummary;
   const triage = async (newRun = false) => {
     if (linkedProjectId === null) return;
-    if (newRun || triageThreads.threads.length === 0) {
-      const prompt = newRun
-        ? "Start a new AI triage thread for this issue? Existing linked threads will be kept. The host's existing permission settings will be used."
-        : "Start an AI triage thread for this issue? It will inspect the linked local project using the host's existing permission settings.";
-      if (!window.confirm(prompt)) return;
+    const previous = triageThreads.threads[0];
+    if (!newRun && previous) {
+      navigate.toThread(previous.threadId);
+      return;
     }
+    const prompt = (newRun ? "Start another AI investigation? Existing threads will be kept." : "Start an AI investigation?") +
+      " BB sends issue identifiers, severity, counts and limited exception metadata to the linked project's model." +
+      " The provider must support Plan mode. The agent will be asked to inspect code and propose a fix." +
+      " The underlying workspace allows edits if you approve execution or leave Plan mode.";
+    if (!window.confirm(prompt)) return;
     setTriageLoading(true);
     setTriageError(null);
     try {
@@ -3525,7 +3538,7 @@ function SentryIssueEmbedPanel({ params }: PluginThreadPanelProps) {
     return <div className="p-4 text-sm text-muted-foreground">Loading Sentry connections…</div>;
   }
   const connection = state.connections.find((item) => item.id === target.connectionId);
-  if (connection === undefined || !connection.projectSlugs.includes(target.projectSlug)) {
+  if (!connection?.configured || !connection.projectSlugs.includes(target.projectSlug)) {
     return (
       <div className="m-4 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
         This Sentry connection or project is no longer configured.
@@ -3535,6 +3548,7 @@ function SentryIssueEmbedPanel({ params }: PluginThreadPanelProps) {
 
   return (
     <IssueDetailPage
+      key={connection.cacheId}
       connection={connection}
       projectSlug={target.projectSlug}
       issueId={target.issueId}
@@ -3559,6 +3573,7 @@ function PluginPage({ subPath }: { subPath: string }) {
     if (connection !== undefined && connection.configured && connection.projectSlugs.includes(route.projectSlug)) {
       return (
         <IssueDetailPage
+          key={connection.cacheId}
           connection={connection}
           projectSlug={route.projectSlug}
           issueId={route.issueId}
@@ -3569,6 +3584,7 @@ function PluginPage({ subPath }: { subPath: string }) {
   }
   return (
     <IssuesPage
+      key={JSON.stringify(state.connections.map((connection) => connection.cacheId))}
       connections={state.connections}
       refreshConnections={state.refresh}
       connectionError={state.error}
