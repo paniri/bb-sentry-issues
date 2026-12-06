@@ -174,3 +174,30 @@ test("sends only allowlisted context in a structured Plan turn and in mentions",
     await host.harness.lifecycle.dispose();
   }
 });
+
+test("routes triage to the chosen provider and worktree within the linked project", async () => {
+  const { host, restore } = await loadHost(() => response({ id: "42", project: { slug: "web" } }));
+  const environment = { type: "provider", environmentProviderId: "environment-git-worktree",
+    inputs: { baseBranch: "release" }, machine: { type: "existing", hostId: "host-1" } };
+  const selection = { projectId: "local-web", providerId: "claude-code", model: "selected-model",
+    reasoningLevel: "high", serviceTier: "default", environment, notes: "Inspect the failing route." };
+  const open = (value) => host.harness.behavior.callRpc("triageIssue", {
+    connectionId: "work", projectSlug: "web", issueId: "42", newRun: true, selection: value,
+  });
+  try {
+    await assert.rejects(open({ ...selection, projectId: "other" }), /linked to this Sentry issue/);
+    host.harness.sdk.stub("environments.get", () => ({ id: "env-1", projectId: "other" }));
+    await assert.rejects(open({ ...selection, environment: { type: "reuse", environmentId: "env-1" } }), /linked BB project/);
+    assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 0);
+    await open(selection);
+    const [spawn] = host.harness.inspection.sdk.callsTo("threads.spawn")[0];
+    assert.deepEqual(spawn.environment, environment);
+    for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"]) {
+      assert.equal(spawn[key], selection[key]);
+      assert.equal(spawn.executionInputSources[key], "explicit");
+    }
+    assert.equal(spawn.permissionMode, "accept-edits");
+    assert.equal(spawn.input[0].mentions[0].resource.name, "plan");
+    assert.match(spawn.input[0].text, /Inspect the failing route/);
+  } finally { restore(); await host.harness.lifecycle.dispose(); }
+});

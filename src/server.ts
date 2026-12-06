@@ -471,7 +471,44 @@ const triageThreadSchema = z.object({
 const triageThreadsResultSchema = z.object({
   threads: z.array(triageThreadSchema).max(20),
 }).strict();
+// These are the environment request shapes emitted by BB's native new-thread composer.
+const selectionId = z.string().trim().min(1).max(512);
+const machineInputs = z.json().nullable().default(null);
+const triageEnvironment = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("project-default") }),
+  z.object({ type: z.literal("reuse"), environmentId: selectionId }),
+  z.object({
+    type: z.literal("provider"), environmentProviderId: selectionId, inputs: machineInputs,
+    machine: z.discriminatedUnion("type", [
+      z.object({ type: z.literal("existing"), hostId: selectionId }),
+      z.object({ type: z.literal("new"), machineProviderId: selectionId, inputs: machineInputs }),
+    ]).optional(),
+  }),
+  z.object({
+    type: z.literal("host"), hostId: selectionId.optional(),
+    workspace: z.discriminatedUnion("type", [
+      z.object({ type: z.literal("personal") }),
+      z.object({ type: z.literal("managed-worktree"), baseBranch: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("default") }),
+        z.object({ kind: z.literal("named"), name: selectionId }),
+      ]) }),
+      z.object({ type: z.literal("unmanaged"), path: z.string().nullable(), branch: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("existing"), name: selectionId }),
+        z.object({ kind: z.literal("new"), baseBranch: selectionId }),
+      ]).optional() }),
+    ]),
+  }),
+]);
+const triageSelection = z.object({
+  projectId: selectionId, providerId: selectionId, model: selectionId, reasoningLevel: selectionId,
+  serviceTier: selectionId.optional(),
+  environment: triageEnvironment,
+  sessionOptions: z.record(selectionId, z.union([z.string().max(512), z.boolean()])).optional(),
+  sendAt: z.number().int().positive().optional(),
+  notes: z.string().max(8000),
+}).strict();
 const triageIssueInputSchema = issueDetailInputSchema.extend({
+  selection: triageSelection.optional(),
   newRun: z.boolean().optional(),
 }).strict();
 const triageResultSchema = z.object({
@@ -2865,7 +2902,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function spawnTriageThread(
     current: StoredConfiguration,
-    input: { connectionId: string; projectSlug: string; issueId: string; newRun?: boolean },
+    input: z.infer<typeof triageIssueInputSchema>,
     operation: TargetOperation,
   ): Promise<TriageResult> {
     operation.assertActive();
@@ -2874,6 +2911,14 @@ export default async function plugin(bb: BbPluginApi) {
     if (issueId === "") throw new Error("Choose a Sentry issue before starting triage.");
     const projectId = await resolveLinkedLocalProjectId(target.connection, target.projectSlug);
     operation.assertActive();
+    const selection = input.selection;
+    if (selection && selection.projectId !== projectId) {
+      throw new Error("Choose the BB project linked to this Sentry issue.");
+    }
+    if (selection?.environment.type === "reuse") {
+      const environment = await bb.sdk.environments.get({ environmentId: selection.environment.environmentId });
+      if (environment.projectId !== projectId) throw new Error("Choose an environment in the linked BB project.");
+    }
     const key = triageOperationKey(target.connection.id, target.projectSlug, issueId);
     const running = triageInFlight.get(key);
     if (!input.newRun && running !== undefined) return await running;
@@ -2916,13 +2961,23 @@ export default async function plugin(bb: BbPluginApi) {
       operation.assertActive();
       const thread = (await bb.sdk.threads.spawn({
         projectId,
-        environment: { type: "project-default" },
+        environment: selection?.environment ?? { type: "project-default" },
+        ...(selection && {
+          providerId: selection.providerId, model: selection.model, reasoningLevel: selection.reasoningLevel,
+          ...(selection.serviceTier !== undefined && { serviceTier: selection.serviceTier }),
+          ...(selection.sessionOptions !== undefined && { sessionOptions: selection.sessionOptions }),
+          ...(selection.sendAt !== undefined && { sendAt: selection.sendAt }),
+          executionInputSources: {
+            providerId: "explicit", model: "explicit", reasoningLevel: "explicit", permissionMode: "explicit",
+            ...(selection.serviceTier ? { serviceTier: "explicit" as const } : {}),
+          },
+        }),
         title: "Sentry issue investigation",
         permissionMode: "accept-edits",
         // BB recognizes Plan through a builtin command mention. Plain "/plan" text is an ordinary turn.
         input: [{
           type: "text",
-          text: triagePrompt(target.connection, target.projectSlug, issue, target.token),
+          text: [triagePrompt(target.connection, target.projectSlug, issue, target.token), selection?.notes].filter(Boolean).join("\n\n"),
           mentions: [{
             start: 0, end: 5,
             resource: {

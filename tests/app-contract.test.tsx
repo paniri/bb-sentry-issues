@@ -3,7 +3,7 @@
 import { fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { describe, expect, it } from "vitest";
-import type { SentryIssueCard } from "../src/sentry-core";
+import { normalizeIssueDetail, type SentryIssueCard } from "../src/sentry-core";
 
 const baseCard: SentryIssueCard = {
   issue: {
@@ -72,7 +72,7 @@ describe("Sentry issue message cards", () => {
               };
           },
         },
-        openThreadPanel: () => true,
+        experimental_panel: { openTab: () => true },
       },
     );
 
@@ -92,10 +92,10 @@ describe("Sentry issue message cards", () => {
       .toBe("https://sentry.example.test/issues/42");
 
     fireEvent.click(rendered.getByRole("button", { name: /View Sentry issue LA_API-3Z/iu }));
-    expect(rendered.inspection.navigateCalls).toContainEqual({
-      method: "openThreadPanel",
+    expect(rendered.inspection.experimental_panelCalls).toContainEqual({
+      method: "openTab",
       options: {
-        actionId: "issue",
+        tab: { context: { kind: "thread" }, availability: "action", id: "issue" },
         title: "LA_API-3Z",
         params: {
           connectionId: "work",
@@ -115,4 +115,44 @@ describe("Sentry issue message cards", () => {
     expect(rendered.inspection.rpcCalls).toEqual([]);
     rendered.lifecycle.unmount();
   });
+});
+
+it("opens the native triage composer only for a new run, and waits for submit", async () => {
+  const app = await loadPluginApp(() => import("../src/app.tsx"));
+  const page = app.navPanels.find((item) => item.id === "issues")!;
+  const requests: unknown[] = [];
+  let threads: { threadId: string; projectId: string; status: string; createdAt: string; title: string }[] = [];
+  const rendered = renderSlot(page, { subPath: "issue/work/web/42" }, { rpc: {
+    getConnections: () => ({ connections: [{
+      id: "work", cacheId: "cache", label: "Work", configured: true, projectSlugs: ["web"],
+      projectLinks: [{ projectSlug: "web", localProjectId: "local-web" }], issueStatusWriteProjectSlugs: [],
+    }] }),
+    getLocalProjects: () => ({ projects: [{ id: "local-web", name: "Web", repositories: [] }] }),
+    getIssueDetail: () => ({ issue: normalizeIssueDetail({ id: "42", title: "Test", project: { slug: "web" } }), warning: null, fetchedAt: null, fromCache: true }),
+    getTriageThreads: () => ({ threads }),
+    triageIssue: (input) => {
+      requests.push(input);
+      threads = [{ threadId: "triage-1", projectId: "local-web", status: "idle", createdAt: "2026-01-01", title: "Triage" }];
+      return { threadId: "triage-1", relatedThreads: threads, reused: false };
+    },
+  } });
+  try {
+    const start = () => fireEvent.click(rendered.getByRole("button", { name: "Start triage" }));
+    await waitFor(() => expect(rendered.getByRole("button", { name: "Start triage" })).toBeTruthy());
+    start();
+    expect(rendered.getByTestId("bb-new-thread-composer").getAttribute("data-default-project-id")).toBe("local-web");
+    fireEvent.click(rendered.getByRole("button", { name: "Cancel" }));
+    expect(rendered.queryByTestId("bb-new-thread-composer")).toBeNull();
+    expect(requests).toEqual([]);
+    start();
+    fireEvent.click(rendered.getByTestId("bb-new-thread-composer-submit"));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]).toMatchObject({ issueId: "42", selection: { projectId: "local-web", providerId: "codex" } });
+    await waitFor(() => expect(rendered.getByRole("button", { name: "Open triage" })).toBeTruthy());
+    fireEvent.click(rendered.getByRole("button", { name: "Open triage" }));
+    expect(rendered.queryByTestId("bb-new-thread-composer")).toBeNull();
+    fireEvent.click(rendered.getByRole("button", { name: "New triage run" }));
+    expect(rendered.getByTestId("bb-new-thread-composer")).toBeTruthy();
+    expect(requests).toHaveLength(1);
+  } finally { rendered.lifecycle.unmount(); }
 });

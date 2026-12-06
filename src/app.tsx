@@ -29,8 +29,8 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import type { PluginMessageDirectiveProps, PluginThreadPanelProps } from "@get-bb/plugin-sdk";
-import { definePluginApp, UrlLink, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import type { PluginMessageDirectiveProps, NewThreadRequest } from "@get-bb/plugin-sdk";
+import { definePluginApp, experimental_NewThreadComposer as NewThreadComposer, experimental_useAppPanel, UrlLink, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { automaticLocalProjectLink } from "./project-linking";
 import type { LocalProjectIdentity } from "./project-linking";
@@ -1658,6 +1658,7 @@ function SentryIssueCardShell({
 
 function SentryIssueDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
   const navigate = useBbNavigate();
+  const panel = experimental_useAppPanel();
   const target = parseSentryIssueDirective(attributes);
   const fallbackTitle = attributes.title?.trim() || null;
   const { state, retry } = useSentryIssueCard(target);
@@ -1720,8 +1721,8 @@ function SentryIssueDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
   const SeverityIcon = severityIcons[severity];
   const tone = issueStatusTone(issue.status);
   const openInSidePanel = () => {
-    const opened = navigate.openThreadPanel({
-      actionId: "issue",
+    const opened = panel.openTab({
+      tab: { id: "issue", context: { kind: "thread" }, availability: "action" },
       title: issue.shortId,
       params: target,
     });
@@ -2298,28 +2299,14 @@ function IssueBadge({ dark = false }: { dark?: boolean }) {
   );
 }
 
-function NewIssueBadge() {
+function useNewIssueBadge() {
   const badge = useIssueBadge();
   if (badge === null || badge.newIssueCount === 0) return null;
 
   const accessibleLabel =
     "New Sentry issues detected since last sync" +
     (badge.error ? "; sync needs attention" : "");
-  return (
-    <span
-      aria-label={accessibleLabel}
-      className={
-        "inline-flex h-5 max-w-full shrink-0 items-center gap-0.5 rounded-md px-1 text-[10px] font-semibold leading-none tracking-tight ring-1 ring-inset " +
-        (badge.error
-          ? "bg-primary/10 text-primary ring-primary/30"
-          : "bg-accent/15 text-accent-foreground ring-accent/30")
-      }
-      title={accessibleLabel}
-    >
-      <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={2.25} />
-      <span>New</span>
-    </span>
-  );
+  return { text: "New", label: accessibleLabel };
 }
 
 function IssuesPage({
@@ -2917,6 +2904,7 @@ function IssueDetailPage({
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const { projects: localProjects } = useLocalProjects();
+  const [triageSetup, setTriageSetup] = useState<"first" | "another" | null>(null);
   const [triageLoading, setTriageLoading] = useState(false);
   const [triageError, setTriageError] = useState<string | null>(null);
   const [statusAction, setStatusAction] = useState<SentryIssueStatus>("resolved");
@@ -3001,24 +2989,41 @@ function IssueDetailPage({
       navigate.toThread(previous.threadId);
       return;
     }
-    const prompt = (newRun ? "Start another AI investigation? Existing threads will be kept." : "Start an AI investigation?") +
-      " BB sends issue identifiers, severity, counts and limited exception metadata to the linked project's model." +
-      " The provider must support Plan mode. The agent will be asked to inspect code and propose a fix." +
-      " The underlying workspace allows edits if you approve execution or leave Plan mode.";
-    if (!window.confirm(prompt)) return;
+    setTriageError(null);
+    setTriageSetup(newRun ? "another" : "first");
+  };
+
+  const startTriage = async (request: NewThreadRequest) => {
+    if (triageSetup === null || triageLoading) return;
     setTriageLoading(true);
     setTriageError(null);
     try {
+      if (request.projectId !== linkedProjectId) throw new Error("Choose the BB project linked to this issue.");
+      if (request.permissionMode !== "accept-edits") throw new Error("Choose a Plan-capable provider and the Accept edits permission setting for triage.");
+      if (request.pluginSubmission) throw new Error("Use Send or Schedule to start the investigation.");
+      const notes = request.input.map((part) => {
+        if (part.type !== "text" || part.mentions?.length) throw new Error("Use plain text for triage instructions.");
+        return part.text;
+      }).join("\n").trim();
       const result = await rpc.call("triageIssue", {
         connectionId: connection.id,
         projectSlug,
         issueId,
-        ...(newRun ? { newRun: true } : {}),
+        newRun: triageSetup === "another",
+        selection: {
+          projectId: request.projectId, providerId: request.providerId, model: request.model,
+          reasoningLevel: request.reasoningLevel, environment: request.environment, notes,
+          ...(request.serviceTier !== undefined && { serviceTier: request.serviceTier }),
+          ...(request.sessionOptions !== undefined && { sessionOptions: request.sessionOptions }),
+          ...(request.sendAt !== undefined && { sendAt: request.sendAt }),
+        },
       });
+      setTriageSetup(null);
       await triageThreads.refresh();
       navigate.toThread(result.threadId);
     } catch (cause) {
       setTriageError(errorMessage(cause));
+      throw cause;
     } finally {
       setTriageLoading(false);
     }
@@ -3172,6 +3177,27 @@ function IssueDetailPage({
             ) : null}
           </div>
         </div>
+
+        {triageSetup && linkedProjectId && (
+          <section aria-label="Start Sentry triage" className={panelClass + " space-y-3 p-4"}>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-semibold">Start triage</h2>
+              <ActionButton type="button" variant="quiet" disabled={triageLoading} onClick={() => setTriageSetup(null)}>Cancel</ActionButton>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              Choose a Plan-capable model and a workspace for {linkedProject?.name ?? "the linked project"}.
+              Sending shares issue identifiers and limited exception metadata with that model.
+            </p>
+            <NewThreadComposer
+              defaultProjectId={linkedProjectId}
+              defaultPermissionMode="accept-edits"
+              initialPrompt="Investigate this issue and propose a fix."
+              draftKey={JSON.stringify(["sentry-triage", connection.id, projectSlug, issueId, linkedProjectId])}
+              layout="document"
+              onSubmit={startTriage}
+            />
+          </section>
+        )}
 
         <section className={`relative overflow-hidden rounded-2xl border border-foreground/10 bg-foreground text-background shadow-md dark:border-foreground/15 dark:bg-[#171a21] dark:text-foreground`}>
           <span className="pointer-events-none absolute -right-12 -top-20 size-64 rounded-full border-[24px] border-destructive/15" aria-hidden="true" />
@@ -3522,7 +3548,7 @@ function IssueDetailPage({
   );
 }
 
-function SentryIssueEmbedPanel({ params }: PluginThreadPanelProps) {
+function SentryIssueEmbedPanel({ params }: { params: unknown }) {
   const navigate = useBbNavigate();
   const state = useConnections();
   const target = parseSentryIssuePanelParams(params);
@@ -3548,7 +3574,7 @@ function SentryIssueEmbedPanel({ params }: PluginThreadPanelProps) {
 
   return (
     <IssueDetailPage
-      key={connection.cacheId}
+      key={JSON.stringify([connection.cacheId, target.projectSlug, target.issueId])}
       connection={connection}
       projectSlug={target.projectSlug}
       issueId={target.issueId}
@@ -3573,7 +3599,7 @@ function PluginPage({ subPath }: { subPath: string }) {
     if (connection !== undefined && connection.configured && connection.projectSlugs.includes(route.projectSlug)) {
       return (
         <IssueDetailPage
-          key={connection.cacheId}
+          key={JSON.stringify([connection.cacheId, route.projectSlug, route.issueId])}
           connection={connection}
           projectSlug={route.projectSlug}
           issueId={route.issueId}
@@ -3610,9 +3636,11 @@ export default definePluginApp((app) => {
     icon: "Bug",
     path: "issues",
     component: PluginPage,
-    experimental_sidebarAccessory: NewIssueBadge,
+    experimental_useBadge: useNewIssueBadge,
   });
-  app.slots.threadPanelAction({
+  app.slots.experimental_tab({
+    context: { kind: "thread" },
+    availability: "action",
     id: "issue",
     title: "Sentry issue",
     icon: "Bug",

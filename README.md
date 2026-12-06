@@ -114,9 +114,7 @@ Triage can detect a local BB project when its checkout's `origin` repository
 matches the Sentry project slug exactly and uniquely. Detection is performed by
 this plugin from BB's project list; it does not depend on the GitHub Extended
 plugin. Ambiguous or unmatched repositories can be linked manually in the
-connection form, and a manual link always takes precedence. The first
-**Triage** action for an issue reopens its persisted linked thread; starting a
-new run is explicitly confirmed and preserves earlier links. New investigations request the provider's structured Plan action and BB's
+connection form, and a manual link always takes precedence. **Start triage** and **New triage run** open BB’s native new-thread composer in the linked project. Choose a provider, model, and workspace (including a new worktree and its base branch, when available), then submit. **Open triage** reopens the existing linked thread. Cancelling leaves previous investigations intact. New investigations request the provider's structured Plan action and BB's
 `accept-edits` permission mode. BB supports `accept-edits`, `auto` and `full`.
 The first uses a writable workspace with user-reviewed escalation. Plan mode
 asks the provider to investigate and propose a plan for approval before execution.
