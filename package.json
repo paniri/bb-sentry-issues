@@ -1,20 +1,20 @@
 {
-  "name": "bb-plugin-sentry-issues",
+  "name": "bb-plugin-sentry-issues-hardened",
   "version": "0.1.2",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MacHatter1/bb-sentry-issues.git",
+    "url": "git+https://github.com/paniri/bb-sentry-issues.git",
     "directory": "."
   },
-  "homepage": "https://github.com/MacHatter1/bb-sentry-issues",
+  "homepage": "https://github.com/paniri/bb-sentry-issues",
   "type": "module",
   "engines": {
     "bb": ">=0.48.1",
     "bbPluginSdk": ">=0.4.21"
   },
   "bb": {
-    "name": "Sentry Issues",
+    "name": "Sentry Issues (Hardened)",
     "description": "Sentry issue browser and status controls for BB.",
     "branding": {
       "icon": "Bug"
